@@ -595,8 +595,8 @@
     }
     if (msg.type === 'RUN_IMAGE_API') {
       const client = GeBridgeLib.createGeminiClient({ target: msg.target, origin: window.location.origin, log });
-      GeBridgeLib.runImageGeneration(client, msg.prompt, msg.aspect, { modelId: msg.modelId })
-        .then((r) => sendResponse({ ok: true, mime: r.mime, b64: r.b64, text: r.text }))
+      GeBridgeLib.runImageGeneration(client, msg.prompt, msg.aspect, { modelId: msg.modelId, deleteChat: msg.deleteChat !== false, log })
+        .then((r) => sendResponse({ ok: true, mime: r.mime, b64: r.b64, text: r.text, chatDeleted: r.chatDeleted }))
         .catch((err) => sendResponse({ ok: false, error: err.message, step: err.step, httpStatus: err.httpStatus, network: Boolean(err.network) }));
       return true;
     }

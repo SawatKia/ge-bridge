@@ -473,7 +473,16 @@ var GeBridgeLib = globalThis.GeBridgeLib || (() => {
       return fileId;
     }
 
-    return { ensureJwt, createSession, streamAssist, downloadFile, addContextFile };
+    // Deletes a chat from the user's Gemini history (what the web UI's delete does).
+    async function deleteSession(session) {
+      await post('delete', 'widgetDeleteSession', {
+        ...baseBody(),
+        deleteSessionRequest: { name: session }
+      });
+      log.info('api session deleted', {});
+    }
+
+    return { ensureJwt, createSession, streamAssist, downloadFile, addContextFile, deleteSession };
   }
 
   // One chat turn: reuses `session` when given, else creates one. A 404 on a reused session
@@ -500,18 +509,37 @@ var GeBridgeLib = globalThis.GeBridgeLib || (() => {
   }
 
   // One image: a fresh session with Gemini's image tool on, then the first generated image file.
-  // Resolves { mime, b64, text, session }. Rejects with step 'image' when Gemini answers without an image.
+  // Resolves { mime, b64, text, session, chatDeleted }. Rejects with step 'image' when Gemini answers without an image.
+  // opts.deleteChat (default true): the chat is removed from the user's Gemini history afterwards, whether
+  // or not an image came back. A failed delete is logged and never fails the image.
   async function runImageGeneration(client, prompt, aspect, opts = {}) {
     const session = await client.createSession();
-    const out = await client.streamAssist(session, imagePrompt(prompt, aspect), {}, { images: true, modelId: opts.modelId });
-    const file = (out.files || []).find((f) => /^image\/(png|jpeg|webp)$/.test(f.mimeType)) || (out.files || [])[0];
-    if (!file) {
-      const err = new Error(`Gemini returned no image${out.text ? `: ${out.text.slice(0, 200)}` : ''}`);
-      err.step = 'image';
+    const cleanup = async () => {
+      if (opts.deleteChat === false || typeof client.deleteSession !== 'function') return false;
+      try {
+        await client.deleteSession(session);
+        return true;
+      } catch (err) {
+        if (opts.log) opts.log.warn('image chat not deleted', { step: err.step, httpStatus: err.httpStatus, error: err.message });
+        return false;
+      }
+    };
+    let out, file, b64;
+    try {
+      out = await client.streamAssist(session, imagePrompt(prompt, aspect), {}, { images: true, modelId: opts.modelId });
+      file = (out.files || []).find((f) => /^image\/(png|jpeg|webp)$/.test(f.mimeType)) || (out.files || [])[0];
+      if (!file) {
+        const err = new Error(`Gemini returned no image${out.text ? `: ${out.text.slice(0, 200)}` : ''}`);
+        err.step = 'image';
+        throw err;
+      }
+      b64 = await client.downloadFile(session, file.fileId);
+    } catch (err) {
+      await cleanup();
       throw err;
     }
-    const b64 = await client.downloadFile(session, file.fileId);
-    return { mime: file.mimeType || 'image/png', b64, text: out.text, session };
+    const chatDeleted = await cleanup();
+    return { mime: file.mimeType || 'image/png', b64, text: out.text, session, chatDeleted };
   }
 
   function toModelSlug(raw) {
