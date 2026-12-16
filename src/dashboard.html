@@ -31,7 +31,7 @@
   <div class="wrap">
     <div class="bar">
       <div>
-        <h1>⚡ GeBridge v2 — Windows Tray Local AI Server</h1>
+        <h1>⚡ GeBridge — Local AI Server for Gemini Enterprise</h1>
         <div class="sub" id="tabSummary">Waiting for Chrome / Edge Extension connection...</div>
       </div>
       <div class="pills">
@@ -49,7 +49,7 @@
     <div class="grid">
       <div class="card">
         <h2>Model Discovery & Default Selection</h2>
-        <label class="sub">Default Model (used by System Tray & fallback):</label>
+        <label class="sub">Default Model (used when a harness sends none):</label>
         <select id="modelSelect"></select>
         <label class="sub" style="margin-top:8px;display:block;">Reasoning Effort:</label>
         <select id="effortSelect">
@@ -69,10 +69,12 @@
 
       <div class="card">
         <h2>1-Click Harness Integrations & Pairing</h2>
-        <div class="sub">Local Pairing Token (stored in Windows Credential Manager):</div>
+        <div class="sub">Pairing token (your API key for every harness; keep it private):</div>
         <input id="tokenInput" readonly value="__INJECT_BRIDGE_TOKEN__" style="margin-top:6px;font-family:monospace;" />
         <div class="row">
           <button id="copyTokenBtn">Copy Token</button>
+          <button id="copyOpenaiBtn" class="sec">Copy OpenAI env</button>
+          <button id="copyClaudeBtn" class="sec">Copy Claude Code env</button>
           <button id="linkMausBtn">⚡ Auto-Link OpenMausBot</button>
           <button id="resetBtn" class="sec">Reset Session Cache</button>
         </div>
@@ -157,7 +159,7 @@
           reasoningEffort: document.getElementById('effortSelect').value
         })
       });
-      flash('modelToast', 'Saved default model & synced with Windows System Tray!');
+      flash('modelToast', 'Saved the default model.');
     };
 
     document.getElementById('refreshModelsBtn').onclick = async () => {
@@ -168,6 +170,16 @@
     document.getElementById('copyTokenBtn').onclick = async () => {
       await navigator.clipboard.writeText(TOKEN);
       flash('intToast', 'Copied pairing token!');
+    };
+
+    const origin = location.origin;
+    document.getElementById('copyOpenaiBtn').onclick = async () => {
+      await navigator.clipboard.writeText(`OPENAI_BASE_URL=${origin}/v1\nOPENAI_API_KEY=${TOKEN}\nOPENAI_MODEL=${document.getElementById('modelSelect').value || 'default'}`);
+      flash('intToast', 'Copied OPENAI_BASE_URL, OPENAI_API_KEY and OPENAI_MODEL. Paste them into Hermes, Cline or your tool.');
+    };
+    document.getElementById('copyClaudeBtn').onclick = async () => {
+      await navigator.clipboard.writeText(`ANTHROPIC_BASE_URL=${origin}\nANTHROPIC_AUTH_TOKEN=${TOKEN}`);
+      flash('intToast', 'Copied ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN for Claude Code (no /v1 at the end).');
     };
 
     document.getElementById('linkMausBtn').onclick = async () => {

@@ -70,3 +70,23 @@ mod tests {
         assert!(matches!(err, SendError::Connect(_)));
     }
 }
+
+/// How to start the server on this OS, for error messages.
+pub fn start_hint() -> &'static str {
+    if cfg!(windows) {
+        "Start ge-bridge.exe (double-click it, or run scripts\\windows\\run.ps1)."
+    } else {
+        "Start it with ./ge-bridge in another terminal (or scripts/linux/run.sh, scripts/macos/run.sh)."
+    }
+}
+
+/// The unpacked browser extension folder: next to the binaries (a dist package)
+/// or at the repo root when the binaries are in target/<profile>/.
+pub fn extension_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    [bin.join("extension"), bin.join("..").join("..").join("extension")]
+        .into_iter()
+        .find(|d| d.join("manifest.json").is_file())
+        .map(|d| d.canonicalize().unwrap_or(d))
+}

@@ -55,7 +55,7 @@ describe('generated images are saved into the asking bot\'s working folder', () 
     assert.match(files[0], /^red-apple-white-table-\d+\.png$/);
     assert.deepEqual(fs.readFileSync(path.join(dir, files[0])), Buffer.from(FAKE_PNG_B64, 'base64'));
     assert.ok(content.startsWith(REPLY), 'the model reply comes first');
-    const url = `file:///${path.join(dir, files[0]).replace(/\\/g, '/').replace(/ /g, '%20')}`;
+    const url = `file:///${path.join(dir, files[0]).replace(/\\/g, '/').replace(/^\/+/, '').replace(/ /g, '%20')}`;
     assert.ok(content.includes(`![${files[0]}](${url})`), content);
     assert.ok(content.includes(`Saved to [\`${files[0]}\`](${url})`), content);
   });

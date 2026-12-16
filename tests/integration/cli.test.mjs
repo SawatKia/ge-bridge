@@ -5,10 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setup } from '../support/harness.mjs';
-import { BIN_DIR } from '../support/server.mjs';
+import { BIN_DIR, EXE_SUFFIX } from '../support/server.mjs';
 import { FAKE_PNG_B64 } from '../support/fake-extension.mjs';
 
-const CLI = path.join(BIN_DIR, 'ge-bridge-cli.exe');
+const CLI = path.join(BIN_DIR, `ge-bridge-cli${EXE_SUFFIX}`);
 
 describe('ge-bridge-cli against an isolated server', () => {
   let s;
@@ -62,6 +62,31 @@ describe('ge-bridge-cli against an isolated server', () => {
     const bad = await run('logs', '--level', 'loud');
     assert.notEqual(bad.code, 0);
     assert.match(bad.stderr, /unknown level/);
+  });
+
+  it('env prints the harness settings with this server\'s port and token', async () => {
+    const token = (await run('token')).stdout.trim();
+    const sh = await run('env', '--shell', 'sh');
+    assert.equal(sh.code, 0, sh.stderr);
+    assert.match(sh.stdout, new RegExp(`^export OPENAI_BASE_URL='http://127\\.0\\.0\\.1:${s.port}/v1'$`, 'm'));
+    assert.ok(sh.stdout.includes(`export OPENAI_API_KEY='${token}'`));
+    assert.match(sh.stdout, new RegExp(`^export ANTHROPIC_BASE_URL='http://127\\.0\\.0\\.1:${s.port}'$`, 'm'));
+    const ps = await run('env', 'anthropic', '--shell', 'powershell');
+    assert.ok(ps.stdout.includes(`$env:ANTHROPIC_AUTH_TOKEN = '${token}'`));
+    assert.doesNotMatch(ps.stdout, /OPENAI/);
+    const dot = await run('env', 'openai', '--shell', 'dotenv');
+    assert.match(dot.stdout, /^OPENAI_MODEL=\S+$/m);
+    assert.notEqual((await run('env', 'nope')).code, 0);
+  });
+
+  it('models --default sets the default model and refuses unknown ids', async () => {
+    const set = await run('models', '--default', 'gemini-test-flash');
+    assert.equal(set.code, 0, set.stderr);
+    assert.match(set.stdout, /Default model set to gemini-test-flash\./);
+    assert.match(set.stdout, /^\s+\* gemini-test-flash/m);
+    const bad = await run('models', '--default', 'not-a-model');
+    assert.notEqual(bad.code, 0);
+    assert.match(bad.stderr, /not in the model list/);
   });
 
   it('bad usage exits non-zero with a hint', async () => {

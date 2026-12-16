@@ -231,10 +231,20 @@ mod tests {
     fn names_urls_and_the_reply_note() {
         assert_eq!(file_name("Chibi sticker of a cute Japanese girl, waving", 17, "image/png"), "chibi-sticker-cute-japanese-girl-17.png");
         assert_eq!(file_name("สติกเกอร์", 5, "image/jpeg"), "image-5.jpg");
-        let p = Path::new("D:\\My Project\\sticker_lines\\generated-images\\a b.png");
-        assert_eq!(file_url(p), "file:///D:/My%20Project/sticker_lines/generated-images/a%20b.png");
+        let (p, url) = if cfg!(windows) {
+            (
+                Path::new("D:\\My Project\\sticker_lines\\generated-images\\a b.png"),
+                "file:///D:/My%20Project/sticker_lines/generated-images/a%20b.png",
+            )
+        } else {
+            (
+                Path::new("/home/u/My Project/sticker_lines/generated-images/a b.png"),
+                "file:///home/u/My%20Project/sticker_lines/generated-images/a%20b.png",
+            )
+        };
+        assert_eq!(file_url(p), url);
         let note = reply_note(p);
-        assert!(note.contains("![a b.png](file:///D:/My%20Project/sticker_lines/generated-images/a%20b.png)"));
+        assert!(note.contains(&format!("![a b.png]({url})")));
         assert!(note.contains("Saved to [`a b.png`]("));
     }
 
