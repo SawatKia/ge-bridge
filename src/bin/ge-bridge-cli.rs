@@ -2,6 +2,7 @@
 //! It talks to the local server over HTTP with the stored pairing token; it never starts the server.
 
 use base64::Engine;
+use ge_bridge::harness::{self, HarnessStatus, LinkCtx};
 use ge_bridge::http_client::{self, SendError};
 use ge_bridge::{config, logview, omb, state};
 use serde_json::{json, Value};
@@ -15,7 +16,7 @@ const HELP: &str = "ge-bridge-cli: test and diagnose a running ge-bridge
 USAGE: ge-bridge-cli <command> [options]
 
 COMMANDS
-  doctor                     Check server, token, extension, Gemini tab, models, OpenMausBot link
+  doctor                     Check server, token, extension, Gemini tab, models, and harness links
   status                     One-screen summary of the running server
   models [--refresh]         List models (cached 24 h); --refresh rescans the Gemini model picker now
   tabs                       List the Gemini tabs and API lanes the server can use
@@ -28,6 +29,9 @@ COMMANDS
                              lowest level shown (default info; debug shows everything), --grep keeps
                              entries containing TEXT, --json prints the raw JSON lines
   acp                        Run as an ACP agent on stdio (for OpenMausBot customAcp / Zed)
+  link [--list|--all|<id>] [--config PATH]
+                             Detect or auto-configure harnesses (openmausbot, openbot, claude-code, zed,
+                             opencode, hermes). Use --config PATH for a non-default config file.
   link-openmausbot           Write or refresh the OpenMausBot instance and image provider
   token                      Print the pairing token (keep it private)
   help                       Show this help
@@ -71,7 +75,10 @@ impl Client {
 }
 
 fn error_message(r: &Reply) -> String {
-    r.body.pointer("/error/message").and_then(Value::as_str).map(String::from)
+    r.body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(String::from)
         .unwrap_or_else(|| format!("HTTP {}", r.status))
 }
 
@@ -102,17 +109,24 @@ fn cmd_doctor(c: &Client) -> bool {
             ok = false;
         }
     };
-    println!("ge-bridge doctor (127.0.0.1:{})", c.port);
 
+    println!("ge-bridge doctor (127.0.0.1:{})", c.port);
     let health = c.get("/api/health");
     check(
         matches!(&health, Ok(r) if r.status == 200),
-        match &health { Ok(r) => format!("server answers (version {})", r.body["version"].as_str().unwrap_or("?")), Err(_) => String::new() },
-        match &health { Err(e) => format!("{e}. Start ge-bridge.exe."), Ok(r) => format!("health check returned HTTP {}", r.status) },
+        match &health {
+            Ok(r) => format!("server answers (version {})", r.body["version"].as_str().unwrap_or("?")),
+            Err(_) => String::new(),
+        },
+        match &health {
+            Err(e) => format!("{e}. Start ge-bridge.exe."),
+            Ok(r) => format!("health check returned HTTP {}", r.status),
+        },
     );
     if health.is_err() {
         return false;
     }
+
     let st = match status(c) {
         Ok(s) => {
             check(true, "pairing token accepted".into(), String::new());
@@ -124,44 +138,107 @@ fn cmd_doctor(c: &Client) -> bool {
         }
     };
 
-    check(st["extensionConnected"] == true, "browser extension connected".into(),
-        "browser extension not connected: load extension/ in Chrome or Edge and open its popup".into());
+    check(
+        st["extensionConnected"] == true,
+        "browser extension connected".into(),
+        "browser extension not connected: load extension/ in Chrome or Edge and open its popup".into(),
+    );
     let browser = st["browserTabs"].as_u64().unwrap_or(0);
-    check(browser > 0, format!("{browser} Gemini browser tab(s) open"),
-        "no Gemini tab open: open your Gemini Enterprise page and sign in (API lanes still work without one)".into());
-    check(st["geminiTargetSet"] == true, "Gemini home URL known".into(),
-        "Gemini home URL unknown: open your Gemini Enterprise home page once".into());
+    check(
+        browser > 0,
+        format!("{browser} Gemini browser tab(s) open"),
+        "no Gemini tab open: open your Gemini Enterprise page and sign in (API lanes still work without one)".into(),
+    );
+    check(
+        st["geminiTargetSet"] == true,
+        "Gemini home URL known".into(),
+        "Gemini home URL unknown: open your Gemini Enterprise home page once".into(),
+    );
     let models = st["models"].as_array().map(Vec::len).unwrap_or(0);
     let model_age = st["modelsAgeSecs"].as_u64();
-    check(models > 0 && model_age.is_some(),
-        format!("{models} models, scanned {}; default {}", age(model_age), st["defaultModel"].as_str().unwrap_or("?")),
-        "models never scanned from Gemini: click 🔄 Models on the page pill, or run `ge-bridge-cli models --refresh`".into());
+    let default_model = st["defaultModel"].as_str().unwrap_or("default");
+    check(
+        models > 0 && model_age.is_some(),
+        format!("{models} models, scanned {}; default {default_model}", age(model_age)),
+        "models never scanned from Gemini: click 🔄 Models on the page pill, or run `ge-bridge-cli models --refresh`".into(),
+    );
 
-    let maus = dirs::home_dir().map(|h| h.join(".openmausbot").join("config.json"));
-    match maus.as_ref().filter(|p| p.exists()).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-        None => println!("  · OpenMausBot not found (skip)"),
-        Some(cfg) => {
-            let cli = cfg["instances"][omb::link::ACP_INSTANCE]["config"]["cli"].as_str().unwrap_or("");
-            let exe = cli.trim_start_matches('"').split(".exe").next().map(|p| format!("{p}.exe")).unwrap_or_default();
-            check(!cli.is_empty() && std::path::Path::new(&exe).exists(),
-                format!("OpenMausBot ACP engine runs {cli}"),
-                "OpenMausBot ACP engine missing or its exe moved: run `ge-bridge-cli link-openmausbot`, then restart OpenMausBot".into());
-            if cfg["instances"].get(omb::link::OLD_INSTANCE).is_some() {
-                println!("  · the old `{}` instance is still there; `ge-bridge-cli link-openmausbot` replaces it", omb::link::OLD_INSTANCE);
+    // Check all supported harnesses
+    let ctx = LinkCtx::from_runtime(c.port, &c.token, default_model, true);
+    for h in harness::detect_all(&ctx) {
+        match h.status {
+            HarnessStatus::Linked => println!("  ✔ {} linked", h.name),
+            HarnessStatus::Outdated => {
+                println!("  ✘ {} config is outdated (port/token/exe changed): run `ge-bridge-cli link {}`", h.name, h.id);
+                ok = false;
             }
-            let img = &cfg["imageGen"];
-            let img_here = img["primary"]["provider"] == "custom"
-                && img["customUrl"].as_str() == Some(&format!("http://127.0.0.1:{}/v1", c.port));
-            if img_here {
-                check(img["customApiKey"].as_str() == Some(&c.token), "OpenMausBot image generation uses ge-bridge".into(),
-                    "OpenMausBot image provider has an old token: run `ge-bridge-cli link-openmausbot`".into());
-            } else {
-                println!("  · OpenMausBot image generation uses another provider (left as is)");
+            HarnessStatus::Unlinked => {
+                println!("  · {} detected but not linked: run `ge-bridge-cli link {}`", h.name, h.id);
             }
+            HarnessStatus::NotInstalled | HarnessStatus::ManualOnly => {}
         }
     }
+
     println!("{}", if ok { "All checks passed." } else { "Some checks failed; see above." });
     ok
+}
+
+fn cmd_link(c: &Client, target: &str, all: bool, list: bool, custom_config: Option<&str>) -> Result<(), String> {
+    if list || (!all && target.is_empty()) {
+        let r = c.get("/api/harnesses")?;
+        if r.status != 200 {
+            return Err(error_message(&r));
+        }
+        println!("{:<15} {:<24} {:<10} {:<14} {}", "ID", "HARNESS", "PROTOCOL", "STATUS", "CONFIG");
+        for h in r.body["harnesses"].as_array().into_iter().flatten() {
+            println!(
+                "{:<15} {:<24} {:<10} {:<14} {}",
+                h["id"].as_str().unwrap_or(""),
+                h["name"].as_str().unwrap_or(""),
+                h["protocol"].as_str().unwrap_or(""),
+                h["status"].as_str().unwrap_or(""),
+                h["config_path"].as_str().unwrap_or("(manual)"),
+            );
+        }
+        println!("\nRun `ge-bridge-cli link <id>` or `ge-bridge-cli link --all` to auto-configure.");
+        return Ok(());
+    }
+
+    if all {
+        let r = c.call("POST", "/api/harnesses/link", Some(&json!({ "all": true })), 15)?;
+        if r.status != 200 {
+            return Err(error_message(&r));
+        }
+        let linked = r.body["linked"].as_array().cloned().unwrap_or_default();
+        let errors = r.body["errors"].as_array().cloned().unwrap_or_default();
+        if linked.is_empty() && errors.is_empty() {
+            println!("All detected harnesses are already linked (run `ge-bridge-cli link --list` to inspect).");
+        }
+        for rep in linked {
+            println!("  ✔ {} -> {} ({})", rep["name"].as_str().unwrap_or(""), rep["path"].as_str().unwrap_or(""), rep["message"].as_str().unwrap_or(""));
+        }
+        for err in &errors {
+            eprintln!("  ✘ {}", err.as_str().unwrap_or("unknown error"));
+        }
+        return if errors.is_empty() { Ok(()) } else { Err("Some harnesses failed to link".into()) };
+    }
+
+    let mut payload = json!({ "id": target });
+    if let Some(p) = custom_config {
+        payload["path"] = json!(p);
+    }
+    let r = c.call("POST", "/api/harnesses/link", Some(&payload), 15)?;
+    if r.status != 200 {
+        return Err(error_message(&r));
+    }
+    let rep = &r.body["report"];
+    println!(
+        "Linked {}: {}\n{}",
+        rep["name"].as_str().unwrap_or(target),
+        rep["path"].as_str().unwrap_or(""),
+        rep["message"].as_str().unwrap_or("")
+    );
+    Ok(())
 }
 
 fn cmd_status(c: &Client) -> Result<(), String> {
@@ -272,7 +349,7 @@ fn split_args(args: &[String]) -> (Vec<String>, std::collections::HashMap<String
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if matches!(a.as_str(), "--model" | "--size" | "--out" | "-o" | "-n" | "--level" | "--grep") && i + 1 < args.len() {
+        if matches!(a.as_str(), "--model" | "--size" | "--out" | "-o" | "-n" | "--level" | "--grep" | "--config") && i + 1 < args.len() {
             opts.insert(a.trim_start_matches('-').to_string(), args[i + 1].clone());
             i += 2;
             continue;
@@ -303,6 +380,7 @@ fn main() -> ExitCode {
     }
     let (pos, opts, flags) = split_args(&args[1..]);
     let prompt = pos.join(" ");
+
     let result: Result<(), String> = match cmd {
         "doctor" => return if cmd_doctor(&Client::new()) { ExitCode::SUCCESS } else { ExitCode::FAILURE },
         "status" => cmd_status(&Client::new()),
@@ -321,6 +399,13 @@ fn main() -> ExitCode {
             opts.get("level").map(String::as_str),
             opts.get("grep").map(String::as_str),
             flags.iter().any(|f| f == "--json"),
+        ),
+        "link" => cmd_link(
+            &Client::new(),
+            &prompt,
+            flags.iter().any(|f| f == "--all"),
+            flags.iter().any(|f| f == "--list"),
+            opts.get("config").map(String::as_str),
         ),
         "link-openmausbot" => {
             let c = Client::new();
