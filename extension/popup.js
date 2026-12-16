@@ -1,15 +1,30 @@
 const $ = (id) => document.getElementById(id);
+
 const hostIn = $('host');
 const tokenIn = $('token');
 const urlIn = $('geminiUrl');
 const errEl = $('err');
 const hintEl = $('hint');
+const srvHintEl = $('srvHint');
 const outEl = $('out');
 const transportSel = $('transport');
 const modelSel = $('defaultModel');
-const pacingIn = { on: $('pacingOn'), wpmMin: $('wpmMin'), wpmMax: $('wpmMax'), minDelay: $('minDelay'), maxDelay: $('maxDelay') };
+const logLevelSel = $('logLevelSel');
+const logFilterLevel = $('logFilterLevel');
+const logFilterSrc = $('logFilterSrc');
+const logFilterText = $('logFilterText');
+const logListEl = $('logList');
+const pacingIn = {
+  on: $('pacingOn'),
+  wpmMin: $('wpmMin'),
+  wpmMax: $('wpmMax'),
+  minDelay: $('minDelay'),
+  maxDelay: $('maxDelay')
+};
 
 const log = GeBridgeLog;
+let cachedLogEntries = [];
+
 log.info('popup opened');
 
 const send = (msg) => chrome.runtime.sendMessage(msg).catch((err) => {
@@ -22,29 +37,49 @@ function setStatus(prefix, cls, text) {
   $(prefix + 'Txt').textContent = text;
 }
 
+// ---------- state refresh ----------
+
 async function refresh() {
   const s = await send({ type: 'POPUP_STATE' });
   if (!s) return;
+
   if (document.activeElement !== hostIn) hostIn.value = s.host || '127.0.0.1:8787';
-  if (s.token && !tokenIn.value) tokenIn.value = s.token;
-  if (s.homeUrl && !urlIn.value) urlIn.value = s.homeUrl;
+  if (document.activeElement !== tokenIn && s.token && !tokenIn.value) tokenIn.value = s.token;
+  if (document.activeElement !== urlIn && s.homeUrl && !urlIn.value) urlIn.value = s.homeUrl;
   if (s.transport && document.activeElement !== transportSel) transportSel.value = s.transport;
+  if (s.logLevel && document.activeElement !== logLevelSel) logLevelSel.value = s.logLevel;
   if (document.activeElement !== modelSel) fillModels(s.scannedModels || [], s.defaultModel || 'auto');
   if (s.pacing && !Object.values(pacingIn).includes(document.activeElement)) showPacing(s.pacing);
 
-  if (s.wsConnected) setStatus('srv', 'ok', 'Connected and paired');
-  else if (s.serverUp) setStatus('srv', '', s.lastError || 'Running, connecting...');
-  else setStatus('srv', 'bad', 'Server not running');
+  if (s.wsConnected) {
+    setStatus('srv', 'ok', 'Connected and paired');
+    srvHintEl.textContent = '';
+  } else if (s.serverUp) {
+    setStatus('srv', '', s.lastError || 'Running, connecting...');
+    srvHintEl.textContent = s.lastHint || '';
+  } else {
+    setStatus('srv', 'bad', s.lastError || 'Server not reachable');
+    srvHintEl.textContent = s.lastHint || '';
+  }
 
   if (s.geminiTabs && s.homeUrl) setStatus('gem', 'ok', 'Tab open, home URL learned');
   else if (s.geminiTabs) setStatus('gem', '', 'Tab open, open your home page to learn URL');
   else setStatus('gem', s.homeUrl ? '' : 'bad', s.homeUrl ? 'No tab open (URL saved)' : 'No tab open, URL unknown');
 }
 
+// ---------- ping formatters ----------
+
 function formatServerPing(r) {
-  if (!r?.ok) return r?.error || 'No response from extension';
+  if (!r) return 'No response from extension';
+  if (!r.ok) {
+    return [
+      `Server check FAILED (${r.code || 'ERROR'})`,
+      `Reason: ${r.error || 'Unknown error'}`,
+      r.hint ? `Fix: ${r.hint}` : ''
+    ].filter(Boolean).join('\n');
+  }
   return [
-    `Server OK ${r.ms} ms`,
+    `Server OK ${r.ms} ms (${r.host})`,
     `version ${r.version || '?'}`,
     `WS ${r.wsState}, server sees extension: ${r.extensionConnected ? 'yes' : 'no'}`
   ].join('\n');
@@ -62,35 +97,16 @@ function formatGeminiPing(r) {
   return lines.join('\n');
 }
 
-$('pingSrvBtn').onclick = async () => {
-  log.info('popup: click Ping server');
-  outEl.textContent = 'Pinging server...';
-  const r = await send({ type: 'POPUP_PING_SERVER' });
-  log.info('popup: Ping server result', { ok: r?.ok, ms: r?.ms, wsState: r?.wsState, error: r?.error });
-  outEl.textContent = formatServerPing(r);
-  refresh();
-};
-
-$('pingGemBtn').onclick = async () => {
-  log.info('popup: click Ping Gemini');
-  outEl.textContent = 'Pinging Gemini...';
-  const r = await send({ type: 'POPUP_PING_GEMINI' });
-  log.info('popup: Ping Gemini result', { ok: r?.ok, noTab: r?.noTab, error: r?.error, steps: r?.steps });
-  outEl.textContent = formatGeminiPing(r);
-};
+// ---------- models & pacing ----------
 
 function fillModels(models, selected) {
   const opts = [['auto', 'Auto (Gemini chooses)']];
-  for (const m of models) if (m && m.id && m.available !== false) opts.push([m.id, `${m.display_name || m.id} (${m.id})`]);
+  for (const m of models) {
+    if (m && m.id && m.available !== false) opts.push([m.id, `${m.display_name || m.id} (${m.id})`]);
+  }
   if (!opts.some(([id]) => id === selected)) opts.push([selected, `${selected} (not in last scan)`]);
   modelSel.replaceChildren(...opts.map(([id, label]) => new Option(label, id, false, id === selected)));
 }
-
-modelSel.onchange = async () => {
-  log.info('popup: change default model', { model: modelSel.value });
-  const r = await send({ type: 'POPUP_SET_DEFAULT_MODEL', model: modelSel.value });
-  errEl.textContent = r?.ok ? `Default model: ${r.defaultModel}.` : 'Could not save default model.';
-};
 
 function showPacing(p) {
   pacingIn.on.checked = p.enabled;
@@ -120,96 +136,87 @@ async function savePacing() {
     : 'Pacing off: questions are sent right away.';
 }
 
-for (const el of Object.values(pacingIn)) el.onchange = savePacing;
+// ---------- filterable logs ----------
 
-transportSel.onchange = async () => {
-  log.info('popup: change transport', { transport: transportSel.value });
-  const r = await send({ type: 'POPUP_SET_TRANSPORT', transport: transportSel.value });
-  errEl.textContent = r?.ok ? `Transport set to ${r.transport}.` : 'Could not save transport.';
-};
+function renderFilteredLogs() {
+  const lvl = logFilterLevel.value;
+  const src = logFilterSrc.value;
+  const query = logFilterText.value.trim().toLowerCase();
 
-$('openBtn').onclick = async () => {
-  log.info('popup: click Open Gemini');
-  const r = await send({ type: 'POPUP_OPEN_GEMINI' });
-  log.info('popup: Open Gemini result', { ok: r?.ok, hasTarget: r?.hasTarget });
-  hintEl.textContent = r && !r.hasTarget
-    ? 'Your home URL is not known yet. Sign in, open your Gemini Enterprise home page and it will be learned, or paste it under Advanced.'
-    : '';
-};
+  const filtered = cachedLogEntries.filter((e) => {
+    if (lvl !== 'all' && e.level !== lvl) return false;
+    if (src !== 'all' && e.src !== src) return false;
+    if (query) {
+      const hay = `${e.msg || ''} ${e.data ? JSON.stringify(e.data) : ''}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
 
-$('saveUrlBtn').onclick = async () => {
-  log.info('popup: click Save Gemini URL');
-  const r = await send({ type: 'POPUP_SET_GEMINI_URL', url: urlIn.value });
-  log.info('popup: Save Gemini URL result', { ok: r?.ok, cleared: r?.cleared });
-  errEl.textContent = r?.ok
-    ? (r.cleared ? 'Gemini URL cleared.' : 'Gemini URL saved.')
-    : 'Not a Gemini Enterprise home URL (needs /home/cid/<id>?csesidx=<digits>).';
-  refresh();
-};
+  $('logCount').textContent = `Showing ${filtered.length} / ${cachedLogEntries.length} entries`;
 
-$('saveBtn').onclick = async () => {
-  log.info('popup: click Save & Connect');
-  const r = await send({ type: 'POPUP_SAVE', host: hostIn.value.trim(), token: tokenIn.value.trim() });
-  log.info('popup: Save & Connect result', { ok: r?.ok });
-  setTimeout(refresh, 400);
-};
+  const recent = filtered.slice(-150).reverse();
+  logListEl.replaceChildren();
+  if (!recent.length) {
+    const empty = document.createElement('div');
+    empty.className = 'note';
+    empty.textContent = 'No matching log entries.';
+    logListEl.appendChild(empty);
+    return;
+  }
 
-$('scanBtn').onclick = async () => {
-  log.info('popup: click Scan models');
-  const r = await send({ type: 'POPUP_SCAN_MODELS' });
-  log.info('popup: Scan models result', { ok: r?.ok });
-  errEl.textContent = r?.ok ? 'Scanning Gemini Model Picker...' : 'Open Gemini Enterprise tab first.';
-};
+  for (const e of recent) {
+    const row = document.createElement('div');
+    row.className = 'log-item';
 
-$('dashBtn').onclick = () => {
-  log.info('popup: click Open Control Center');
-  chrome.tabs.create({ url: 'http://' + (hostIn.value.trim() || '127.0.0.1:8787') });
-};
+    const ts = document.createElement('span');
+    ts.className = 'log-ts';
+    ts.textContent = new Date(e.ts).toLocaleTimeString();
 
-$('calBtn').onclick = async () => {
-  log.info('popup: click Calibrate');
-  const r = await send({ type: 'POPUP_CALIBRATE' });
-  log.info('popup: Calibrate result', { ok: r?.ok });
-  await new Promise((res) => setTimeout(res, 150));
-  window.close();
-};
+    const badge = document.createElement('span');
+    badge.className = `lvl-${e.level}`;
+    badge.textContent = `[${e.level.toUpperCase()}] `;
+
+    const srcEl = document.createElement('span');
+    srcEl.className = 'log-src';
+    srcEl.textContent = `(${e.src})`;
+
+    const msgEl = document.createElement('span');
+    const dataStr = e.data !== undefined ? ` ${JSON.stringify(e.data)}` : '';
+    msgEl.textContent = `${e.msg}${dataStr}`;
+
+    row.append(ts, badge, srcEl, msgEl);
+    logListEl.appendChild(row);
+  }
+}
 
 async function refreshLogs() {
   const r = await send({ type: 'GET_LOGS' });
-  if (!r) { $('logCount').textContent = 'Entries: unavailable'; return; }
-  $('logCount').textContent = `Entries buffered: ${r.count}`;
+  if (!r) {
+    $('logCount').textContent = 'Entries: unavailable';
+    return;
+  }
+  cachedLogEntries = Array.isArray(r.entries) ? r.entries : [];
+  if (r.level && document.activeElement !== logLevelSel) logLevelSel.value = r.level;
   $('logLast').textContent = r.lastError
     ? `Last error: ${new Date(r.lastError.ts).toLocaleTimeString()} ${GeBridgeLog.redactString(r.lastError.msg)}`
     : 'No errors logged.';
+  renderFilteredLogs();
 }
 
 function stamp() {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
-$('dlLogBtn').onclick = async () => {
-  log.info('popup: click Download log');
-  const r = await send({ type: 'GET_LOGS' });
-  if (!r) { errEl.textContent = 'Could not read log from background.'; return; }
-  const body = r.entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
-  const url = URL.createObjectURL(new Blob([body], { type: 'application/x-ndjson' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `ge-bridge-extension-${stamp()}.jsonl`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
-  log.info('popup: log downloaded', { entries: r.entries.length });
-};
-
 function formatDiagnostics(d) {
   const lines = [
     `GeBridge ${d.version || '?'} (extension id ${d.extensionId || '?'})`,
     `UA: ${d.userAgent || '?'}`,
     `Server up: ${d.serverUp}, WS connected: ${d.wsConnected}`,
-    `Last error: ${d.lastError || 'none'}`
-  ];
+    `Last error: ${d.lastError || 'none'}`,
+    d.lastHint ? `Hint: ${d.lastHint}` : ''
+  ].filter(Boolean);
+
   const g = d.diag;
   if (g) {
     lines.push(`Tabs matching patterns: ${g.matched}, candidate gemini/vertexaisearch tabs: ${g.candidates}`);
@@ -224,6 +231,119 @@ function formatDiagnostics(d) {
   }
   return GeBridgeLog.redactString(lines.join('\n'));
 }
+
+// ---------- event bindings ----------
+
+$('pingSrvBtn').onclick = async () => {
+  log.info('popup: click Ping server');
+  outEl.textContent = 'Pinging server...';
+  const r = await send({ type: 'POPUP_PING_SERVER' });
+  log.info('popup: Ping server result', { ok: r?.ok, code: r?.code, ms: r?.ms, wsState: r?.wsState, error: r?.error });
+  outEl.textContent = formatServerPing(r);
+  refresh();
+};
+
+$('pingGemBtn').onclick = async () => {
+  log.info('popup: click Ping Gemini');
+  outEl.textContent = 'Pinging Gemini...';
+  const r = await send({ type: 'POPUP_PING_GEMINI' });
+  log.info('popup: Ping Gemini result', { ok: r?.ok, noTab: r?.noTab, error: r?.error });
+  outEl.textContent = formatGeminiPing(r);
+};
+
+modelSel.onchange = async () => {
+  log.info('popup: change default model', { model: modelSel.value });
+  const r = await send({ type: 'POPUP_SET_DEFAULT_MODEL', model: modelSel.value });
+  errEl.textContent = r?.ok ? `Default model: ${r.defaultModel}.` : 'Could not save default model.';
+};
+
+for (const el of Object.values(pacingIn)) el.onchange = savePacing;
+
+transportSel.onchange = async () => {
+  log.info('popup: change transport', { transport: transportSel.value });
+  const r = await send({ type: 'POPUP_SET_TRANSPORT', transport: transportSel.value });
+  errEl.textContent = r?.ok ? `Transport set to ${r.transport}.` : 'Could not save transport.';
+};
+
+logLevelSel.onchange = async () => {
+  const r = await send({ type: 'POPUP_SET_LOG_LEVEL', level: logLevelSel.value });
+  errEl.textContent = r?.ok ? `Log level set to ${r.level}.` : 'Could not save log level.';
+  refreshLogs();
+};
+
+logFilterLevel.onchange = renderFilteredLogs;
+logFilterSrc.onchange = renderFilteredLogs;
+logFilterText.oninput = renderFilteredLogs;
+
+$('refreshLogBtn').onclick = refreshLogs;
+
+$('clearLogBtn').onclick = async () => {
+  await send({ type: 'CLEAR_LOGS' });
+  refreshLogs();
+};
+
+$('toggleTokenBtn').onclick = () => {
+  const hidden = tokenIn.type === 'password';
+  tokenIn.type = hidden ? 'text' : 'password';
+  $('toggleTokenBtn').textContent = hidden ? 'Hide' : 'Show';
+};
+
+$('openBtn').onclick = async () => {
+  log.info('popup: click Open Gemini');
+  const r = await send({ type: 'POPUP_OPEN_GEMINI' });
+  hintEl.textContent = r && !r.hasTarget
+    ? 'Your home URL is not known yet. Sign in, open your Gemini Enterprise home page and it will be learned, or paste it under Advanced.'
+    : '';
+};
+
+$('saveUrlBtn').onclick = async () => {
+  log.info('popup: click Save Gemini URL');
+  const r = await send({ type: 'POPUP_SET_GEMINI_URL', url: urlIn.value });
+  errEl.textContent = r?.ok
+    ? (r.cleared ? 'Gemini URL cleared.' : 'Gemini URL saved.')
+    : 'Not a Gemini Enterprise home URL (needs /home/cid/<id>?csesidx=<digits>).';
+  refresh();
+};
+
+$('saveBtn').onclick = async () => {
+  log.info('popup: click Save & Connect');
+  const r = await send({ type: 'POPUP_SAVE', host: hostIn.value.trim(), token: tokenIn.value.trim() });
+  errEl.textContent = r?.ok ? 'Saved host & token. Reconnecting...' : 'Could not save settings.';
+  setTimeout(refresh, 500);
+};
+
+$('scanBtn').onclick = async () => {
+  log.info('popup: click Scan models');
+  const r = await send({ type: 'POPUP_SCAN_MODELS' });
+  errEl.textContent = r?.ok ? 'Scanning Gemini Model Picker...' : 'Open Gemini Enterprise tab first.';
+};
+
+$('dashBtn').onclick = () => {
+  log.info('popup: click Open Control Center');
+  chrome.tabs.create({ url: 'http://' + (hostIn.value.trim() || '127.0.0.1:8787') });
+};
+
+$('calBtn').onclick = async () => {
+  log.info('popup: click Calibrate');
+  await send({ type: 'POPUP_CALIBRATE' });
+  await new Promise((res) => setTimeout(res, 150));
+  window.close();
+};
+
+$('dlLogBtn').onclick = async () => {
+  log.info('popup: click Download log');
+  const r = await send({ type: 'GET_LOGS' });
+  if (!r) { errEl.textContent = 'Could not read log from background.'; return; }
+  const body = r.entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
+  const url = URL.createObjectURL(new Blob([body], { type: 'application/x-ndjson' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `ge-bridge-extension-${stamp()}.jsonl`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+};
 
 $('copyDiagBtn').onclick = async () => {
   log.info('popup: click Copy diagnostics');
@@ -240,7 +360,9 @@ $('copyDiagBtn').onclick = async () => {
   }
 };
 
-$('logsBox').addEventListener('toggle', () => { if ($('logsBox').open) refreshLogs(); });
+$('logsBox').addEventListener('toggle', () => {
+  if ($('logsBox').open) refreshLogs();
+});
 
 refresh();
 refreshLogs();
