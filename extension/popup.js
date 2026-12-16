@@ -62,10 +62,27 @@ async function refresh() {
     srvHintEl.textContent = s.lastHint || '';
   }
 
+  showNextStep(s);
+
   if (s.geminiTabs && s.homeUrl) setStatus('gem', 'ok', 'Tab open, home URL learned');
   else if (s.geminiTabs) setStatus('gem', '', 'Tab open, open your home page to learn URL');
   else setStatus('gem', s.homeUrl ? '' : 'bad', s.homeUrl ? 'No tab open (URL saved)' : 'No tab open, URL unknown');
 }
+
+// ---------- first-run guidance ----------
+
+const NEXT_ACTIONS = ['pingSrvBtn', 'openBtn', 'scanBtn'];
+
+function showNextStep(s) {
+  const n = GeBridgeSetup.nextStep(s);
+  $('next').className = n.done ? 'next done' : 'next';
+  $('nextStep').textContent = n.done ? 'Setup complete' : `Step ${n.step} of ${n.total}`;
+  $('nextTitle').textContent = n.title;
+  $('nextDetail').textContent = n.detail;
+  for (const id of NEXT_ACTIONS) $(id).classList.toggle('focus', id === n.action);
+}
+
+$('ver').textContent = `v${chrome.runtime.getManifest().version}`;
 
 // ---------- ping formatters ----------
 

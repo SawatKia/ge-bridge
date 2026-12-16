@@ -526,7 +526,7 @@ async function fetchHealth(rawHost) {
           code: 'NETWORK_ERROR',
           ms,
           reason: `Cannot reach http://${host}/api/health (${err?.message || 'Failed to fetch'})`,
-          hint: 'Start the local ge-bridge daemon, or verify the host/port under Advanced.'
+          hint: 'Start ge-bridge (double-click ge-bridge.exe on Windows, or run ./ge-bridge on Linux/macOS), or check the host/port under Advanced.'
         };
     log.warn('health check error', { host, code: out.code, ms, error: err?.message });
     return out;
@@ -538,7 +538,7 @@ async function requestPairToken(host) {
     const res = await fetch(`http://${host}/api/pair`, { method: 'POST', signal: AbortSignal.timeout(3000) });
     if (!res.ok) {
       log.warn('pair refused', { host, status: res.status });
-      return { ok: false, reason: `Pairing refused by server (HTTP ${res.status})`, hint: 'Copy the token from the server and paste it under Advanced > Manual Server Token.' };
+      return { ok: false, reason: `Pairing refused by server (HTTP ${res.status})`, hint: 'Get the token with `ge-bridge-cli token` (or tray > Copy Pairing Token on Windows) and paste it under Advanced > Manual Server Token.' };
     }
     const { token } = await res.json();
     const ok = typeof token === 'string' && Boolean(token.trim());

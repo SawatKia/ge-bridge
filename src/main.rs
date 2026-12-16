@@ -1,6 +1,6 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
-use ge_bridge::{config, server, state, tray};
+use ge_bridge::{config, server, state};
 
 use std::sync::Arc;
 
@@ -20,18 +20,28 @@ fn main() {
         return;
     }
 
+    // The tray icon exists only on Windows. Elsewhere the server always runs headless.
+    let headless = cfg.no_tray || !cfg!(windows);
+
     let state = Arc::new(state::AppState::load_or_init());
     let server_state = state.clone();
+    let port = state.prefs.read().port;
     state.log(
         "info",
         format!(
             "ge-bridge {} starting: port={} data_dir={} tray={}",
             env!("CARGO_PKG_VERSION"),
-            state.prefs.read().port,
+            port,
             state::PersistedPrefs::app_dir().display(),
-            if cfg.no_tray { "disabled" } else { "enabled" }
+            if headless { "disabled" } else { "enabled" }
         ),
     );
+    if headless {
+        eprintln!(
+            "ge-bridge {} is running without a tray icon.\n  Dashboard: http://127.0.0.1:{port}/\n  Check it:  ge-bridge-cli doctor\n  Stop it:   Ctrl+C",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 
     // Background 2-thread Tokio async runtime (~3.5 MB RAM)
     let server_thread = std::thread::Builder::new()
@@ -50,14 +60,15 @@ fn main() {
         })
         .expect("Failed to spawn Tokio server thread");
 
-    if cfg.no_tray {
+    if headless {
         // Headless: keep the process alive for as long as the server runs.
         let _ = server_thread.join();
         return;
     }
 
     // Main Thread: Native Win32 System-Tray message loop
-    tray::run_tray_loop(state);
+    #[cfg(windows)]
+    ge_bridge::tray::run_tray_loop(state);
 }
 
 #[cfg(windows)]

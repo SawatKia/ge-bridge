@@ -2,7 +2,7 @@
 name = "ge-bridge"
 version = "2.0.0"
 edition = "2021"
-description = "Lightweight Windows System-Tray Local AI Server bridging Gemini Enterprise web to OpenMausBot and universal AI harnesses"
+description = "Local AI server (Windows tray app, headless on Linux/macOS) bridging Gemini Enterprise web to OpenMausBot and universal AI harnesses"
 
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
@@ -15,14 +15,17 @@ parking_lot = "0.12"
 sha1 = "0.10"
 hex = "0.4"
 rand = "0.8"
-tray-icon = "0.19"
-keyring = { version = "3", features = ["windows-native"] }
 arboard = "3.4"
 dirs = "5.0"
 open = "5.3"
 base64 = "0.22"
 
+# The tray icon and Credential Manager are Windows-only. On Linux and macOS
+# ge-bridge runs headless (dashboard + ge-bridge-cli) and keeps the token in a file,
+# so building there needs no GTK or other system libraries.
 [target.'cfg(windows)'.dependencies]
+tray-icon = "0.19"
+keyring = { version = "3", features = ["windows-native"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security",

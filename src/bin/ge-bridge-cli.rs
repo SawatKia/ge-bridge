@@ -18,7 +18,9 @@ USAGE: ge-bridge-cli <command> [options]
 COMMANDS
   doctor                     Check server, token, extension, Gemini tab, models, and harness links
   status                     One-screen summary of the running server
-  models [--refresh]         List models (cached 24 h); --refresh rescans the Gemini model picker now
+  models [--refresh] [--default ID]
+                             List models (cached 24 h); --refresh rescans the Gemini model picker now;
+                             --default ID sets the model used when a harness sends none
   tabs                       List the Gemini tabs and API lanes the server can use
   chat <prompt> [--model M]  Send one prompt through /v1/chat/completions and print the answer
   image <prompt> [--size WxH] [--out FILE]
@@ -33,8 +35,16 @@ COMMANDS
                              Detect or auto-configure harnesses (openmausbot, openbot, claude-code, zed,
                              opencode, hermes). Use --config PATH for a non-default config file.
   link-openmausbot           Write or refresh the OpenMausBot instance and image provider
+  env [openai|anthropic] [--shell sh|powershell|dotenv]
+                             Print ready-to-paste settings (base URL, API key, model) for a harness
   token                      Print the pairing token (keep it private)
   help                       Show this help
+
+FIRST RUN
+  1. Start the server (ge-bridge.exe on Windows, ./ge-bridge on Linux/macOS).
+  2. Load the extension folder in Chrome or Edge and sign in to Gemini Enterprise.
+  3. ge-bridge-cli doctor     shows what is still missing and the next step.
+  4. ge-bridge-cli env        prints the settings to paste into your harness.
 
 Port and data folder follow GE_BRIDGE_PORT and GE_BRIDGE_DATA_DIR, like the server.";
 
@@ -101,11 +111,16 @@ fn status(c: &Client) -> Result<Value, String> {
 
 fn cmd_doctor(c: &Client) -> bool {
     let mut ok = true;
+    // The first failed check's fix, repeated at the end as the one thing to do next.
+    let mut first_fix: Option<String> = None;
     let mut check = |pass: bool, good: String, bad: String| {
         if pass {
             println!("  ✔ {good}");
         } else {
             println!("  ✘ {bad}");
+            if first_fix.is_none() {
+                first_fix = Some(bad.clone());
+            }
             ok = false;
         }
     };
@@ -119,7 +134,7 @@ fn cmd_doctor(c: &Client) -> bool {
             Err(_) => String::new(),
         },
         match &health {
-            Err(e) => format!("{e}. Start ge-bridge.exe."),
+            Err(e) => format!("{e}. {}", http_client::start_hint()),
             Ok(r) => format!("health check returned HTTP {}", r.status),
         },
     );
@@ -141,7 +156,10 @@ fn cmd_doctor(c: &Client) -> bool {
     check(
         st["extensionConnected"] == true,
         "browser extension connected".into(),
-        "browser extension not connected: load extension/ in Chrome or Edge and open its popup".into(),
+        format!(
+            "browser extension not connected: in Chrome or Edge open chrome://extensions, turn on Developer mode, click Load unpacked and pick {}",
+            http_client::extension_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the extension folder".into())
+        ),
     );
     let browser = st["browserTabs"].as_u64().unwrap_or(0);
     check(
@@ -179,8 +197,50 @@ fn cmd_doctor(c: &Client) -> bool {
         }
     }
 
-    println!("{}", if ok { "All checks passed." } else { "Some checks failed; see above." });
+    if ok {
+        println!("All checks passed. Next: `ge-bridge-cli env` prints the settings for your harness.");
+    } else {
+        println!("Some checks failed; see above.");
+        if let Some(fix) = first_fix {
+            println!("Next: {}", fix.split_once(": ").map(|(_, f)| f).unwrap_or(&fix));
+        }
+    }
     ok
+}
+
+/// `ge-bridge-cli env`: the three settings every harness needs, ready to paste.
+fn cmd_env(c: &Client, which: &str, shell: Option<&str>) -> Result<(), String> {
+    let shell = shell.unwrap_or(if cfg!(windows) { "powershell" } else { "sh" });
+    let line = |k: &str, v: &str| -> Result<String, String> {
+        Ok(match shell {
+            "sh" | "bash" | "zsh" => format!("export {k}='{v}'"),
+            "powershell" | "pwsh" | "ps" => format!("$env:{k} = '{v}'"),
+            "dotenv" | "env" => format!("{k}={v}"),
+            other => return Err(format!("unknown --shell `{other}`; use sh, powershell or dotenv")),
+        })
+    };
+    // The model is only a hint; the server falls back to the default when it is offline.
+    let model = status(c).ok().and_then(|st| st["defaultModel"].as_str().map(String::from)).unwrap_or_else(|| "default".into());
+    let openai = which.is_empty() || which == "openai";
+    let anthropic = which.is_empty() || which == "anthropic";
+    if !openai && !anthropic {
+        return Err(format!("unknown harness kind `{which}`; use openai or anthropic"));
+    }
+    if openai {
+        println!("# OpenAI-style tools (Hermes, Cline, Roo Code, Continue, Aider, OpenWebUI, SDKs)");
+        println!("{}", line("OPENAI_BASE_URL", &format!("http://127.0.0.1:{}/v1", c.port))?);
+        println!("{}", line("OPENAI_API_KEY", &c.token)?);
+        println!("{}", line("OPENAI_MODEL", &model)?);
+    }
+    if openai && anthropic {
+        println!();
+    }
+    if anthropic {
+        println!("# Anthropic-style tools (Claude Code). No /v1 at the end of the base URL.");
+        println!("{}", line("ANTHROPIC_BASE_URL", &format!("http://127.0.0.1:{}", c.port))?);
+        println!("{}", line("ANTHROPIC_AUTH_TOKEN", &c.token)?);
+    }
+    Ok(())
 }
 
 fn cmd_link(c: &Client, target: &str, all: bool, list: bool, custom_config: Option<&str>) -> Result<(), String> {
@@ -252,7 +312,19 @@ fn cmd_status(c: &Client) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_models(c: &Client, refresh: bool) -> Result<(), String> {
+fn cmd_models(c: &Client, refresh: bool, set_default: Option<&str>) -> Result<(), String> {
+    if let Some(id) = set_default {
+        let st = status(c)?;
+        let known = st["models"].as_array().into_iter().flatten().any(|m| m["id"].as_str() == Some(id));
+        if !known && id != "auto" {
+            return Err(format!("`{id}` is not in the model list; run `ge-bridge-cli models` to see the ids"));
+        }
+        let r = c.call("POST", "/api/prefs", Some(&json!({ "defaultModel": id })), 15)?;
+        if r.status != 200 {
+            return Err(error_message(&r));
+        }
+        println!("Default model set to {id}.");
+    }
     if refresh {
         let before = status(c)?["modelsAgeSecs"].as_u64();
         let r = c.call("POST", "/api/refresh-models", Some(&json!({})), 15)?;
@@ -349,7 +421,7 @@ fn split_args(args: &[String]) -> (Vec<String>, std::collections::HashMap<String
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if matches!(a.as_str(), "--model" | "--size" | "--out" | "-o" | "-n" | "--level" | "--grep" | "--config") && i + 1 < args.len() {
+        if matches!(a.as_str(), "--model" | "--size" | "--out" | "-o" | "-n" | "--level" | "--grep" | "--config" | "--default" | "--shell") && i + 1 < args.len() {
             opts.insert(a.trim_start_matches('-').to_string(), args[i + 1].clone());
             i += 2;
             continue;
@@ -384,7 +456,8 @@ fn main() -> ExitCode {
     let result: Result<(), String> = match cmd {
         "doctor" => return if cmd_doctor(&Client::new()) { ExitCode::SUCCESS } else { ExitCode::FAILURE },
         "status" => cmd_status(&Client::new()),
-        "models" => cmd_models(&Client::new(), flags.iter().any(|f| f == "--refresh")),
+        "models" => cmd_models(&Client::new(), flags.iter().any(|f| f == "--refresh"), opts.get("default").map(String::as_str)),
+        "env" => cmd_env(&Client::new(), &prompt, opts.get("shell").map(String::as_str)),
         "tabs" => cmd_tabs(&Client::new()),
         "chat" if !prompt.is_empty() => cmd_chat(&Client::new(), &prompt, opts.get("model").map(String::as_str).unwrap_or("default")),
         "image" if !prompt.is_empty() => cmd_image(

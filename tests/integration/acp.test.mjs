@@ -5,11 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setup } from '../support/harness.mjs';
-import { BIN_DIR } from '../support/server.mjs';
+import { BIN_DIR, EXE_SUFFIX } from '../support/server.mjs';
 import { REPLY, FAKE_PNG_B64 } from '../support/fake-extension.mjs';
 import { startAcp, messageText } from '../support/acp-client.mjs';
 
-const CLI = path.join(BIN_DIR, 'ge-bridge-cli.exe');
+const CLI = path.join(BIN_DIR, `ge-bridge-cli${EXE_SUFFIX}`);
 const FAKE_MCP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../support/fake-mcp.mjs');
 
 const call = (name, args) => `[[CALL]]${JSON.stringify({ name, arguments: args })}[[/CALL]]`;
@@ -133,7 +133,7 @@ describe('ge-bridge-cli acp', () => {
     await acp.request('initialize', { protocolVersion: 1 });
     const sid = await newSession(acp, tmp());
     for (let i = 0; i < 2; i++) {
-      const r = await acp.request('session/prompt', promptOf(sid, call('run_command', { command: 'Write-Output hi' })));
+      const r = await acp.request('session/prompt', promptOf(sid, call('run_command', { command: 'echo hi' })));
       assert.equal(r.result.stopReason, 'end_turn', JSON.stringify(r));
     }
     assert.equal(acp.permissionRequests.length, 1);

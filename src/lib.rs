@@ -15,4 +15,5 @@ pub mod recovery;
 pub mod server;
 pub mod state;
 pub mod stream;
+#[cfg(windows)]
 pub mod tray;
