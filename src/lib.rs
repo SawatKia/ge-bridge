@@ -2,6 +2,7 @@
 
 pub mod acp;
 pub mod config;
+pub mod harness;
 pub mod http_client;
 pub mod images;
 pub mod integrations;
