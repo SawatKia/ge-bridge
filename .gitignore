@@ -8,3 +8,6 @@ Desktop.ini
 *.bak
 handoff/
 work-reports/
+
+# Private notes, kept out of the repo
+idea.md
