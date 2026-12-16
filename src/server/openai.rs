@@ -16,7 +16,69 @@ pub(super) struct ModelsQuery {
     refresh: Option<bool>,
 }
 
+type ImageJob = (String, tokio::sync::oneshot::Receiver<Result<crate::images::GeneratedImage, String>>);
+
+/// Sends `RUN_IMAGE` to the extension. Fails at once (503) when no extension is connected, so a
+/// streamed request still gets a plain HTTP error instead of an empty stream.
+fn start_image_job(state: &Arc<AppState>, req: &crate::images::ValidRequest) -> Result<ImageJob, (StatusCode, String)> {
+    let mut id_bytes = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut id_bytes);
+    let job_id = format!("img_{}", hex::encode(id_bytes));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state.pending_images.lock().insert(job_id.clone(), tx);
+    let cmd = json!({ "type": "RUN_IMAGE", "jobId": job_id, "prompt": req.prompt, "aspect": req.aspect, "deleteChat": req.delete_chat });
+    if let Err(err) = state.send_to_extension(&cmd) {
+        state.pending_images.lock().remove(&job_id);
+        return Err((StatusCode::SERVICE_UNAVAILABLE, err));
+    }
+    state.log(
+        "info",
+        format!("Dispatched {job_id} [image, aspect={}, {}]", req.aspect.unwrap_or("auto"), if req.delete_chat { "delete chat" } else { "keep chat" }),
+    );
+    Ok((job_id, rx))
+}
+
+/// Waits for the extension's `IMAGE_DONE` and keeps the picture for the OpenMausBot folder copy.
+async fn finish_image_job(state: &Arc<AppState>, (job_id, rx): ImageJob, prompt: &str) -> Result<crate::images::GeneratedImage, (StatusCode, String)> {
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(crate::images::IMAGE_TIMEOUT_SECS), rx).await;
+    state.pending_images.lock().remove(&job_id);
+    match outcome {
+        Ok(Ok(Ok(img))) => {
+            state.log(
+                "info",
+                format!("{job_id} done ({}, {} base64 chars, chat {})", img.mime, img.b64.len(), if img.chat_deleted { "deleted" } else { "kept" }),
+            );
+            let mut recent = state.recent_images.lock();
+            if recent.len() >= crate::omb::disk::RECENT_IMAGES_MAX {
+                recent.pop_front();
+            }
+            recent.push_back(crate::omb::disk::RecentImage { prompt: prompt.to_string(), mime: img.mime.clone(), b64: img.b64.clone(), at: now_secs() });
+            Ok(img)
+        }
+        Ok(Ok(Err(err))) => {
+            state.log("warn", format!("{job_id} failed: {err}"));
+            Err((StatusCode::BAD_GATEWAY, format!("Gemini image generation failed: {err}")))
+        }
+        Ok(Err(_)) => Err((StatusCode::BAD_GATEWAY, "Extension disconnected before the image was ready".into())),
+        Err(_) => {
+            state.log("warn", format!("{job_id} timed out"));
+            Err((StatusCode::GATEWAY_TIMEOUT, "Image generation timed out".into()))
+        }
+    }
+}
+
+/// Server-sent events with a keep-alive comment every 10 s, so a harness does not drop a stream
+/// while Gemini draws (10 to 60 s).
+fn sse_response(rx: mpsc::UnboundedReceiver<Result<Event, Infallible>>) -> Response {
+    (
+        [("Access-Control-Allow-Origin", "*")],
+        Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(10))),
+    )
+        .into_response()
+}
+
 /// OpenAI-compatible `POST /v1/images/generations` (OpenMausBot's "custom" image provider and others).
+/// `stream: true` answers with OpenAI's `image_generation.completed` event.
 pub(super) async fn openai_image_generations(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
@@ -40,48 +102,94 @@ pub(super) async fn openai_image_generations(
         Ok(r) => r,
         Err(e) => return reject(StatusCode::BAD_REQUEST, &e),
     };
+    let job = match start_image_job(&state, &req) {
+        Ok(j) => j,
+        Err((status, msg)) => return reject(status, &msg),
+    };
 
-    let mut id_bytes = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut id_bytes);
-    let job_id = format!("img_{}", hex::encode(id_bytes));
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    state.pending_images.lock().insert(job_id.clone(), tx);
-    let cmd = json!({ "type": "RUN_IMAGE", "jobId": job_id, "prompt": req.prompt, "aspect": req.aspect });
-    if let Err(err) = state.send_to_extension(&cmd) {
-        state.pending_images.lock().remove(&job_id);
-        return reject(StatusCode::SERVICE_UNAVAILABLE, &err);
+    if req.stream {
+        let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        tokio::spawn(async move {
+            let ev = match finish_image_job(&state, job, &req.prompt).await {
+                Ok(img) => Event::default().event("image_generation.completed").data(crate::images::completed_event(&img, now_secs()).to_string()),
+                Err((_, msg)) => Event::default().event("error").data(json!({ "type": "error", "error": { "message": msg } }).to_string()),
+            };
+            let _ = sse_tx.send(Ok(ev));
+        });
+        return sse_response(sse_rx);
     }
-    state.log("info", format!("Dispatched {job_id} [image, aspect={}]", req.aspect.unwrap_or("auto")));
 
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(crate::images::IMAGE_TIMEOUT_SECS), rx).await;
-    state.pending_images.lock().remove(&job_id);
-    match outcome {
-        Ok(Ok(Ok(img))) => {
-            state.log("info", format!("{job_id} done ({}, {} base64 chars)", img.mime, img.b64.len()));
-            {
-                let mut recent = state.recent_images.lock();
-                if recent.len() >= crate::omb::disk::RECENT_IMAGES_MAX {
-                    recent.pop_front();
-                }
-                recent.push_back(crate::omb::disk::RecentImage { prompt: req.prompt.clone(), mime: img.mime.clone(), b64: img.b64.clone(), at: now_secs() });
+    match finish_image_job(&state, job, &req.prompt).await {
+        Ok(img) => (
+            StatusCode::OK,
+            [("Access-Control-Allow-Origin", "*")],
+            Json(crate::images::response_body(&img, req.as_url, now_secs())),
+        )
+            .into_response(),
+        Err((status, msg)) => json_error(status, &msg),
+    }
+}
+
+/// `/v1/chat/completions` with `"modalities": ["image", ...]`: the last user message becomes an image
+/// prompt, Gemini draws it in a chat of its own (deleted afterwards), and the picture comes back in
+/// OpenRouter's `message.images` (streamed: one `delta.images` chunk).
+async fn chat_image_completion(state: Arc<AppState>, body: &Value, messages: &[crate::stream::NormalizedMessage]) -> Response {
+    let req = match crate::images::chat_image_request(body, messages) {
+        Ok(r) => r,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    let job = match start_image_job(&state, &req) {
+        Ok(j) => j,
+        Err((status, msg)) => return json_error(status, &msg),
+    };
+    let cmpl_id = format!("chatcmpl_{}", &job.0[4..]);
+    let created = now_secs();
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("gemini-image").to_string();
+    let (id, name) = (cmpl_id.clone(), model.clone());
+    let chunk = move |delta: Value, finish: Value| {
+        json!({
+            "id": id, "object": "chat.completion.chunk", "created": created, "model": name,
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+        })
+        .to_string()
+    };
+
+    if !req.stream {
+        return match finish_image_job(&state, job, &req.prompt).await {
+            Ok(img) => (
+                    StatusCode::OK,
+                    [("Access-Control-Allow-Origin", "*")],
+                    Json(json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [{ "index": 0, "message": crate::images::chat_image_message(&img), "finish_reason": "stop" }]
+                    })),
+                )
+                    .into_response(),
+            Err((status, msg)) => json_error(status, &msg),
+        };
+    }
+
+    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let send = move |data: String| {
+        let _ = sse_tx.send(Ok(Event::default().data(data)));
+    };
+    send(chunk(json!({ "role": "assistant" }), Value::Null));
+    tokio::spawn(async move {
+        match finish_image_job(&state, job, &req.prompt).await {
+            Ok(img) => {
+                let mut delta = crate::images::chat_image_message(&img);
+                delta.as_object_mut().map(|d| d.remove("role"));
+                send(chunk(delta, Value::Null));
+                send(chunk(json!({}), json!("stop")));
             }
-            (
-                StatusCode::OK,
-                [("Access-Control-Allow-Origin", "*")],
-                Json(crate::images::response_body(&img, req.as_url, now_secs())),
-            )
-                .into_response()
+            Err((_, msg)) => send(json!({ "error": { "message": msg } }).to_string()),
         }
-        Ok(Ok(Err(err))) => {
-            state.log("warn", format!("{job_id} failed: {err}"));
-            json_error(StatusCode::BAD_GATEWAY, &format!("Gemini image generation failed: {err}"))
-        }
-        Ok(Err(_)) => json_error(StatusCode::BAD_GATEWAY, "Extension disconnected before the image was ready"),
-        Err(_) => {
-            state.log("warn", format!("{job_id} timed out"));
-            json_error(StatusCode::GATEWAY_TIMEOUT, "Image generation timed out")
-        }
-    }
+        send("[DONE]".into());
+    });
+    sse_response(sse_rx)
 }
 
 /// Standard OpenAI `GET /v1/models` returning live discovered Gemini Enterprise models
@@ -148,6 +256,9 @@ pub(super) async fn openai_chat_completions(
     let messages = parse_openai_messages(&raw_msgs);
     if let Some(r) = reject_non_base64_images(&messages) {
         return r;
+    }
+    if crate::images::chat_wants_image(&body) {
+        return chat_image_completion(state, &body, &messages).await;
     }
     let tools = body.get("tools").and_then(|v| v.as_array()).cloned();
     let req_model = body.get("model").and_then(|v| v.as_str());

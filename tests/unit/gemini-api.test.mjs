@@ -89,7 +89,7 @@ const res = (status, body, chunks) => ({
     : undefined
 });
 
-function harness({ stream, session, auth, lookup, download } = {}) {
+function harness({ stream, session, auth, lookup, download, del } = {}) {
   const calls = [];
   let authN = 0;
   const fetch = async (url, opts = {}) => {
@@ -102,6 +102,7 @@ function harness({ stream, session, auth, lookup, download } = {}) {
     if (url.endsWith('widgetStreamAssist')) return stream(calls.filter((c) => c.url.endsWith('widgetStreamAssist')).length);
     if (url.endsWith('lookupWidgetConfig')) return lookup ? lookup() : res(200, { engineResourceDetails: { projectNumber: '4242' } });
     if (url.includes(':downloadFile?')) return download(url, opts);
+    if (url.endsWith('widgetDeleteSession')) return del ? del() : res(200, {});
     if (url.endsWith('widgetAddContextFile')) {
       const n = calls.filter((c) => c.url.endsWith('widgetAddContextFile')).length;
       return res(200, { addContextFileResponse: { session: SESSION, fileId: `file-${n}` } });
@@ -307,6 +308,41 @@ test('runImageGeneration: image tool on, project looked up once, base64 download
 test('runImageGeneration: no image in the answer rejects with step image', async () => {
   const h = harness({ stream: imageStream(false), download: () => { throw new Error('no download expected'); } });
   await assert.rejects(() => lib.runImageGeneration(h.client, 'x'), (e) => e.step === 'image' && /no image/.test(e.message));
+});
+
+test('runImageGeneration: the chat is deleted after the image, and only then', async () => {
+  const h = harness({
+    session: () => res(200, { session: { name: IMG_SESSION } }),
+    stream: imageStream(),
+    download: () => res(200, PNG_B64)
+  });
+  const out = await lib.runImageGeneration(h.client, 'a red apple', '1:1');
+  assert.equal(out.chatDeleted, true);
+  const urls = h.calls.map((c) => c.url);
+  const del = h.calls.find((c) => c.url.endsWith('widgetDeleteSession'));
+  assert.ok(del, 'widgetDeleteSession called');
+  assert.ok(urls.findIndex((u) => u.includes(':downloadFile?')) < urls.indexOf(del.url), 'delete comes after the download');
+  assert.deepEqual(del.body.deleteSessionRequest, { name: IMG_SESSION });
+  assert.equal(del.body.configId, target.cid);
+});
+
+test('runImageGeneration: deleteChat false keeps the chat', async () => {
+  const h = harness({ stream: imageStream(), download: () => res(200, PNG_B64) });
+  const out = await lib.runImageGeneration(h.client, 'x', undefined, { deleteChat: false });
+  assert.equal(out.chatDeleted, false);
+  assert.ok(!h.calls.some((c) => c.url.endsWith('widgetDeleteSession')));
+});
+
+test('runImageGeneration: a failed delete still returns the image; no image still deletes the chat', async () => {
+  const warned = [];
+  const h = harness({ stream: imageStream(), download: () => res(200, PNG_B64), del: () => res(500, 'boom') });
+  const out = await lib.runImageGeneration(h.client, 'x', undefined, { log: { warn: (m, d) => warned.push(m) } });
+  assert.equal(out.b64, PNG_B64);
+  assert.equal(out.chatDeleted, false);
+  assert.deepEqual(warned, ['image chat not deleted']);
+  const h2 = harness({ stream: imageStream(false) });
+  await assert.rejects(() => lib.runImageGeneration(h2.client, 'x'), (e) => e.step === 'image');
+  assert.ok(h2.calls.some((c) => c.url.endsWith('widgetDeleteSession')), 'empty chat is deleted too');
 });
 
 test('plain chat turns do not turn the image tool on', async () => {

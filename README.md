@@ -255,7 +255,13 @@ curl -H "Authorization: Bearer gemb_YOUR_PAIRING_TOKEN" http://127.0.0.1:8787/v1
 
 It prints the model list. A 401 means the token is wrong. An empty list means the models have not been scanned yet. [`ge-bridge-cli doctor`](#command-line-tool) checks all of this in one go.
 
-Any harness can also generate images; see [Image generation](#image-generation).
+**Image generation(beta)** for any harness: ge-bridge serves the OpenAI Images API at `POST http://127.0.0.1:8787/v1/images/generations` with the same token. Send `{"prompt": "...", "size": "1024x1024"}`; the answer is `{"data": [{"b64_json": "..."}]}`. Set `"response_format": "url"` to get a `data:` URL instead. `size` only picks square, landscape or portrait, `n` must be 1, and `model` is ignored because Gemini chooses its image model. Plain chat requests never generate images; see [Image passthrough](#image-passthrough) for asking through the chat API.
+
+#### Image passthrough
+
+A harness can also get pictures through the chat API, the way OpenRouter does it. Add `"modalities": ["image", "text"]` to a `/v1/chat/completions` request. The last user message becomes the image prompt, and the picture comes back as a data URL in `choices[0].message.images` (`[{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]`), with Gemini's own words in `content`. With `"stream": true` the picture arrives in one `delta.images` chunk. `image_config.aspect_ratio` (`"16:9"`, `"9:16"`, `"1:1"`) picks the frame; without it, an orientation named in the request ("landscape format", "แนวตั้ง") does. Editing an attached image is not supported and returns 400.
+
+`/v1/images/generations` also takes `"stream": true` and then answers with OpenAI's `image_generation.completed` event (Gemini sends no partial images). Both ways draw the picture in a Gemini chat of its own and then delete that chat, so your Gemini history stays clean. Add `"keep_chat": true` to keep it. A failed delete is logged and never fails the image.
 
 ### Choosing a model
 

@@ -1,5 +1,6 @@
 export const FAKE_PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x66, 0x61, 0x6b, 0x65]).toString('base64');
 export const REPLY = 'Hello from the fake extension.';
+export const IMAGE_TEXT = 'Here is your picture.';
 export const TOOL_CHUNKS = [
   'Let me check. <tool_ca',
   'll>{"name":"get_weather","arguments":{"city":"Bangkok"}}</tool_call>',
@@ -91,7 +92,7 @@ export async function startFakeExtension({ base, token, tabIds = [101, 102], nam
     else if (m.type === 'RUN_IMAGE') {
       setTimeout(() => send(m.prompt.includes('[[FAIL]]')
         ? { type: 'IMAGE_DONE', jobId: m.jobId, error: 'Gemini returned no image' }
-        : { type: 'IMAGE_DONE', jobId: m.jobId, mime: 'image/png', b64: FAKE_PNG_B64 }), delayMs);
+        : { type: 'IMAGE_DONE', jobId: m.jobId, mime: 'image/png', b64: FAKE_PNG_B64, text: IMAGE_TEXT, chatDeleted: m.deleteChat !== false }), delayMs);
     }
     else if (m.type === 'RUN_TURN') {
       runTurns.push(m);

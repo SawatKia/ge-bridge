@@ -400,19 +400,19 @@ async function handleRunImage(msg) {
     try {
       let out;
       if (mode === 'api-sw') {
-        out = await GeBridgeLib.runImageGeneration(swClientFor(target), msg.prompt, msg.aspect, { modelId: msg.modelId });
+        out = await GeBridgeLib.runImageGeneration(swClientFor(target), msg.prompt, msg.aspect, { modelId: msg.modelId, deleteChat: msg.deleteChat !== false, log });
       } else {
         const tab = await ensureScriptableTab(null, target, msg.jobId);
         if (!tab) throw Object.assign(new Error('No scriptable Gemini tab for API-from-tab image'), { step: 'auth', network: true });
         const r = await chrome.tabs.sendMessage(tab.id, {
-          type: 'RUN_IMAGE_API', jobId: msg.jobId, prompt: msg.prompt, aspect: msg.aspect, modelId: msg.modelId,
+          type: 'RUN_IMAGE_API', jobId: msg.jobId, prompt: msg.prompt, aspect: msg.aspect, modelId: msg.modelId, deleteChat: msg.deleteChat !== false,
           target: parseGeminiUrl(tab.url) || target
         });
         if (!r || !r.ok) throw Object.assign(new Error((r && r.error) || 'No response from tab'), { step: r && r.step, httpStatus: r && r.httpStatus, network: r && r.network });
         out = r;
       }
-      log.info('RUN_IMAGE done', { jobId: msg.jobId, mode, ms: Date.now() - t0, mime: out.mime, b64Chars: out.b64.length });
-      wsSend({ type: 'IMAGE_DONE', jobId: msg.jobId, mime: out.mime, b64: out.b64, text: out.text || '' });
+      log.info('RUN_IMAGE done', { jobId: msg.jobId, mode, ms: Date.now() - t0, mime: out.mime, b64Chars: out.b64.length, chatDeleted: Boolean(out.chatDeleted) });
+      wsSend({ type: 'IMAGE_DONE', jobId: msg.jobId, mime: out.mime, b64: out.b64, text: out.text || '', chatDeleted: Boolean(out.chatDeleted) });
       notePacingAnswer(msg.jobId, '');
       return;
     } catch (err) {
