@@ -4,6 +4,8 @@ mod supervisor;
 
 use anthropic::anthropic_messages;
 use openai::{openai_chat_completions, openai_image_generations, openai_list_models};
+
+use crate::harness::{self, LinkCtx};
 use crate::state::{AppState, DomStreamEvent, ModelInfo, TabState};
 use crate::stream::{is_base64_image, NormalizedMessage};
 use axum::{
@@ -25,6 +27,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     convert::Infallible,
+    path::Path,
     sync::Arc,
 };
 use tokio::sync::mpsc;
@@ -36,6 +39,7 @@ const DASHBOARD_TEMPLATE: &str = include_str!("../dashboard.html");
 
 pub async fn run_http_server(state: Arc<AppState>) -> Result<(), String> {
     let port = state.prefs.read().port;
+
     let app = Router::new()
         .route("/", get(serve_dashboard))
         .route("/favicon.ico", get(serve_favicon))
@@ -48,6 +52,8 @@ pub async fn run_http_server(state: Arc<AppState>) -> Result<(), String> {
         .route("/api/refresh-models", post(api_refresh_models))
         .route("/api/reset-sessions", post(api_reset_sessions))
         .route("/api/link-openmausbot", post(api_link_openmausbot))
+        .route("/api/harnesses", get(api_list_harnesses))
+        .route("/api/harnesses/link", post(api_link_harness))
         .route("/v1/models", get(openai_list_models))
         .route("/models", get(openai_list_models))
         .route("/v1/chat/completions", post(openai_chat_completions))
@@ -62,8 +68,8 @@ pub async fn run_http_server(state: Arc<AppState>) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| format!("Failed to bind 127.0.0.1:{port}: {e}"))?;
-
     state.log("info", format!("GeBridge v2 listening on http://127.0.0.1:{port}"));
+
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
 
@@ -209,7 +215,6 @@ async fn ws_extension_upgrade(
 async fn handle_extension_ws(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-
     let conn_id = state.ext_link.write().attach(tx.clone());
     state.log("info", "Chromium Extension connected over full-duplex WebSocket.");
     state.notify_tray();
@@ -412,9 +417,63 @@ async fn api_link_openmausbot(headers: HeaderMap, State(state): State<Arc<AppSta
     match crate::omb::link::link_openmausbot(prefs.port, &state.token, &prefs.default_model, prefs.enable_tools_default) {
         Ok(linked) => {
             state.log("info", format!("Auto-linked OpenMausBot at {} (image generation: {})", linked.path.display(), linked.image_gen));
+            state.notify_tray();
             Json(json!({ "ok": true, "path": linked.path.display().to_string(), "imageGen": linked.image_gen, "movedBots": linked.moved_bots })).into_response()
         }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err),
+    }
+}
+
+async fn api_list_harnesses(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
+    if !check_auth(&headers, &state.token) {
+        return json_error(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let prefs = state.prefs.read().clone();
+    let ctx = LinkCtx::from_runtime(prefs.port, &state.token, &prefs.default_model, prefs.enable_tools_default);
+    Json(json!({ "ok": true, "harnesses": harness::detect_all(&ctx) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct LinkHarnessBody {
+    id: Option<String>,
+    all: Option<bool>,
+    path: Option<String>,
+}
+
+async fn api_link_harness(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<LinkHarnessBody>,
+) -> Response {
+    if !check_auth(&headers, &state.token) {
+        return json_error(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let prefs = state.prefs.read().clone();
+    let ctx = LinkCtx::from_runtime(prefs.port, &state.token, &prefs.default_model, prefs.enable_tools_default);
+
+    if body.all == Some(true) {
+        let (linked, errors) = harness::link_all_detected(&ctx);
+        for rep in &linked {
+            state.log("info", format!("Auto-linked {} at {}", rep.name, rep.path.display()));
+        }
+        for err in &errors {
+            state.log("warn", format!("Harness auto-link error: {err}"));
+        }
+        state.notify_tray();
+        return Json(json!({ "ok": errors.is_empty(), "linked": linked, "errors": errors })).into_response();
+    }
+
+    let Some(id) = body.id.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "Provide `id` or `all: true`");
+    };
+    let custom = body.path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(Path::new);
+    match harness::link_by_id(id, &ctx, custom) {
+        Ok(rep) => {
+            state.log("info", format!("Auto-linked {} at {}", rep.name, rep.path.display()));
+            state.notify_tray();
+            Json(json!({ "ok": true, "report": rep })).into_response()
+        }
+        Err(err) => json_error(StatusCode::BAD_REQUEST, &err),
     }
 }
 
@@ -439,7 +498,6 @@ mod tests {
         }
         let svg = image_problem(&img("image/svg+xml", 8)).unwrap();
         assert!(svg.contains("image/svg+xml") && svg.contains("image/png"), "{svg}");
-        // 13981014 base64 chars decode to exactly 10 MiB; one more char is over.
         assert!(image_problem(&img("image/png", 13_981_014)).is_none());
         assert!(image_problem(&img("image/png", 13_981_015)).unwrap().contains("too large"));
         assert!(image_problem("https://example.com/a.png").unwrap().contains("not supported"));
