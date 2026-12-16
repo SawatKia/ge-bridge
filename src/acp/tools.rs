@@ -108,7 +108,11 @@ impl LocalTools {
             ),
             spec(
                 "run_command",
-                "Run a PowerShell command in the working folder. Returns exit code, stdout and stderr.",
+                if cfg!(windows) {
+                    "Run a PowerShell command in the working folder. Returns exit code, stdout and stderr."
+                } else {
+                    "Run a shell (sh) command in the working folder. Returns exit code, stdout and stderr."
+                },
                 json!({
                     "command": {"type": "string", "description": "The command line to run"},
                     "timeout_secs": {"type": "integer", "description": "Kill after this many seconds (default 120, max 600)"}
@@ -765,7 +769,12 @@ mod tests {
     #[test]
     fn paths_outside_root_refused() {
         let t = Tmp::new("outside");
-        for p in [r"..\..\x", "../x.txt", "a/../../x"] {
+        // A backslash separates folders only on Windows; elsewhere `..\..\x` is one in-folder file name.
+        let mut escapes = vec!["../x.txt", "a/../../x"];
+        if cfg!(windows) {
+            escapes.push(r"..\..\x");
+        }
+        for p in escapes {
             let o = t.run("write_file", json!({"path": p, "content": "x"}));
             assert!(o.is_error && o.text.contains("outside the working folder"), "{p}: {}", o.text);
         }

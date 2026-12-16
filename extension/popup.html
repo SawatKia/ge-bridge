@@ -122,10 +122,21 @@
     .lvl-info { color: #38bdf8; }
     .lvl-warn { color: #fbbf24; }
     .lvl-error { color: #f87171; }
+    .next { border: 1px solid #1e3a5f; background: #0f1b33; border-radius: 8px; padding: 8px 10px; margin: 0 0 10px; }
+    .next.done { border-color: #166534; background: #0b1f17; }
+    .next-step { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; }
+    .next-title { font-size: 13px; font-weight: 600; color: #e2e8f0; margin: 2px 0 3px; }
+    .next-detail { font-size: 11px; color: #94a3b8; line-height: 1.4; word-break: break-word; }
+    button.focus { outline: 2px solid #38bdf8; outline-offset: 1px; }
   </style>
 </head>
 <body>
-  <h3>⚡ GeBridge v2 (Tray Edition)</h3>
+  <h3>⚡ GeBridge <span class="note" id="ver"></span></h3>
+  <div class="next" id="next">
+    <div class="next-step" id="nextStep">Setup</div>
+    <div class="next-title" id="nextTitle">Checking...</div>
+    <div class="next-detail" id="nextDetail"></div>
+  </div>
   <div class="st"><span class="dot" id="srvDot"></span><b>Server</b><span id="srvTxt">Checking...</span></div>
   <div class="hint" id="srvHint"></div>
   <div class="st"><span class="dot" id="gemDot"></span><b>Gemini</b><span id="gemTxt">Checking...</span></div>
@@ -145,7 +156,7 @@
   <div class="hint" id="hint"></div>
   <div class="err" id="err"></div>
 
-  <details id="logsBox" open>
+  <details id="logsBox">
     <summary>Logs &amp; Filters</summary>
     <label for="logLevelSel">Capture Log Level</label>
     <select id="logLevelSel">
@@ -243,6 +254,7 @@
   </details>
 
   <script src="lib/log.js"></script>
+  <script src="lib/setup.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

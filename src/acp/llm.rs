@@ -50,7 +50,7 @@ impl Llm {
 
     fn connect(&self, method: &str, path: &str, body: Option<&Value>) -> Result<TcpStream, String> {
         http_client::send(self.port, &self.token, method, path, body, POLL).map_err(|e| match e {
-            SendError::Connect(_) => format!("ge-bridge is not running on 127.0.0.1:{}. Start ge-bridge.exe.", self.port),
+            SendError::Connect(_) => format!("ge-bridge is not running on 127.0.0.1:{}. {}", self.port, http_client::start_hint()),
             SendError::Write(e) => format!("could not send the request to ge-bridge: {e}"),
         })
     }

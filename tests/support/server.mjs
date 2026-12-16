@@ -8,7 +8,9 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // GE_BRIDGE_TEST_BIN_DIR points at another build, e.g. while the release exe is running and locked.
 export const BIN_DIR = process.env.GE_BRIDGE_TEST_BIN_DIR || path.join(ROOT, 'target', 'release');
-const EXE = path.join(BIN_DIR, 'ge-bridge.exe');
+// Windows builds end in .exe; Linux and macOS builds have no extension.
+export const EXE_SUFFIX = process.platform === 'win32' ? '.exe' : '';
+const EXE = path.join(BIN_DIR, `ge-bridge${EXE_SUFFIX}`);
 export const EXT_ORIGIN = 'chrome-extension://lkbfapcoeagmekmncfbdgiefneohalej';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -25,7 +27,7 @@ function freePort() {
 }
 
 export async function startServer() {
-  if (!fs.existsSync(EXE)) throw new Error(`${EXE} not found: run "cargo build --release" first`);
+  if (!fs.existsSync(EXE)) throw new Error(`${EXE} not found: run "cargo build --release" (or scripts/<os>/build) first`);
   const port = await freePort();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ge-bridge-test-'));
   const base = `http://127.0.0.1:${port}`;

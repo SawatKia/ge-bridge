@@ -98,6 +98,21 @@ pub fn load_or_create_token() -> String {
     if crate::config::active().data_dir.is_some() {
         return load_or_create_file_token(&PersistedPrefs::app_dir().join("token"));
     }
+    load_or_create_stored_token()
+}
+
+/// Linux and macOS keep the token in a file readable only by this user,
+/// so ge-bridge and ge-bridge-cli always agree on it.
+#[cfg(not(windows))]
+fn load_or_create_stored_token() -> String {
+    let path = PersistedPrefs::app_dir().join("secret.token");
+    let token = load_or_create_file_token(&path);
+    restrict_to_owner(&path);
+    token
+}
+
+#[cfg(windows)]
+fn load_or_create_stored_token() -> String {
     if let Ok(entry) = keyring::Entry::new("ge-bridge-local", "pairing-token") {
         if let Ok(secret) = entry.get_password() {
             if secret.len() >= 20 {
@@ -110,15 +125,7 @@ pub fn load_or_create_token() -> String {
         }
     }
     // Fallback file in %APPDATA%\ge-bridge\secret.token
-    let fallback = PersistedPrefs::app_dir().join("secret.token");
-    if let Ok(s) = fs::read_to_string(&fallback) {
-        if s.trim().len() >= 20 {
-            return s.trim().to_string();
-        }
-    }
-    let fresh = generate_random_token();
-    let _ = fs::write(&fallback, &fresh);
-    fresh
+    load_or_create_file_token(&PersistedPrefs::app_dir().join("secret.token"))
 }
 
 fn load_or_create_file_token(path: &std::path::Path) -> String {
@@ -131,6 +138,15 @@ fn load_or_create_file_token(path: &std::path::Path) -> String {
     let _ = fs::write(path, &fresh);
     fresh
 }
+
+#[cfg(unix)]
+fn restrict_to_owner(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn restrict_to_owner(_path: &std::path::Path) {}
 
 fn generate_random_token() -> String {
     let mut bytes = [0u8; 24];
@@ -382,7 +398,7 @@ impl AppState {
     pub async fn acquire_tab(&self, preferred_tab_id: Option<i64>) -> Result<i64, String> {
         loop {
             if !self.ext_connected() {
-                return Err("Browser extension is not connected. Open Chrome/Edge and verify GeBridge extension.".into());
+                return Err("Browser extension is not connected. Load the extension folder in Chrome or Edge (chrome://extensions, Developer mode, Load unpacked), keep the browser open, then run `ge-bridge-cli doctor`.".into());
             }
             let notified = self.tab_notify.notified();
             {

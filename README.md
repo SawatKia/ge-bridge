@@ -1,17 +1,83 @@
 # ge-bridge
 
-ge-bridge is a Windows system-tray app written in Rust. It runs a local server on `127.0.0.1:8787` with OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and Anthropic-compatible (`/v1/messages`) endpoints. Each chat turn is forwarded over a WebSocket to a Chromium MV3 extension (in `extension/`). The extension sends the prompt to Gemini Enterprise with your signed-in browser session (`vertexaisearch.cloud.google`) and streams the answer back. OpenMausBot has a one-click setup. Any OpenAI- or Anthropic-compatible harness can connect.
+ge-bridge turns the Gemini Enterprise chat you are already signed in to into a local API. It runs a server on `127.0.0.1:8787` with OpenAI-compatible (`/v1/chat/completions`, `/v1/models`, `/v1/images/generations`) and Anthropic-compatible (`/v1/messages`) endpoints. A Chrome/Edge extension carries each request into your signed-in Gemini Enterprise tab (`vertexaisearch.cloud.google`) and streams the answer back. Any OpenAI- or Anthropic-compatible tool can use it: Claude Code, Cline, Hermes, Continue, Aider, OpenMausBot (one-click setup) and others.
 
 Check your organization's IT policy before automating the web UI of an enterprise tenant.
+
+| | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| Server + API | ✅ | ✅ | ✅ |
+| Tray icon and menu | ✅ | — (use the dashboard and `ge-bridge-cli`) | — (same) |
+| Token storage | Windows Credential Manager | `~/.config/ge-bridge/secret.token` (mode 600) | `~/Library/Application Support/ge-bridge/secret.token` |
+| Setup / build / test scripts | `scripts\windows\*.ps1` | `scripts/linux/*.sh` | `scripts/macos/*.sh` |
+| Status | Main platform | Builds and passes the full test suite | Same code and scripts as Linux; not yet built or run on a Mac |
+
+**Contents:** [Quick start](#quick-start) · [For AI agents](#for-ai-agents) · [How it fits together](#how-it-fits-together) · [Using ge-bridge](#using-ge-bridge) · [Image generation](#image-generation) · [Command-line tool](#command-line-tool) · [Troubleshooting](#if-something-goes-wrong) · [Endpoints](#endpoints) · [Development](#development) · [Known limitations](#known-limitations) · [Repo layout](#repo-layout)
+
+## Quick start
+
+From a fresh clone to the first answer takes four steps. Steps 1 and 4 are commands; steps 2 and 3 happen once in the browser.
+
+**1. Set up, build and start the server.**
+
+| | Windows (PowerShell) | Linux | macOS |
+| --- | --- | --- | --- |
+| Install what is missing (Rust, C linker, Node for tests) | `powershell -ExecutionPolicy Bypass -File scripts\windows\setup.ps1` | `scripts/linux/setup.sh` | `scripts/macos/setup.sh` |
+| Build `ge-bridge` and `ge-bridge-cli` | `powershell -ExecutionPolicy Bypass -File scripts\windows\build.ps1` | `scripts/linux/build.sh` | `scripts/macos/build.sh` |
+| Start the server | `powershell -ExecutionPolicy Bypass -File scripts\windows\run.ps1` (tray icon appears) | `scripts/linux/run.sh` (runs in that terminal) | `scripts/macos/run.sh` (same) |
+
+```bash
+git clone https://github.com/SawatKia/ge-bridge.git
+cd ge-bridge
+scripts/linux/setup.sh      # asks before installing anything; --check only reports, --yes installs without asking
+scripts/linux/build.sh
+scripts/linux/run.sh        # keep this terminal open
+```
+
+Every script takes `--help` (`-?` / `Get-Help` on Windows). If you already have a built copy (`ge-bridge.exe` plus the `extension` folder), skip to step 2 and start it with a double-click.
+
+**2. Load the browser extension.** Open `chrome://extensions` (or `edge://extensions`), turn on **Developer mode**, click **Load unpacked**, and pick the `extension` folder of this repo. Pin it to the toolbar. It pairs with the server by itself within about 20 seconds. Its popup shows a **Step N of 4** box that always names the next thing to do.
+
+**3. Open Gemini Enterprise and scan the models.** Open your organization's Gemini Enterprise page (shaped like `https://vertexaisearch.cloud.google/us/home/cid/<id>?csesidx=<n>`) and sign in. Then click **🔄 Scan Available Models Now** in the popup, or **🔄 Models** on the small pill in the page corner. Do this before you connect a harness: most harnesses read the model list only once.
+
+**4. Check everything, then connect your harness.**
+
+```bash
+target/release/ge-bridge-cli doctor      # every check, and the one thing to do next
+target/release/ge-bridge-cli env         # base URL, API key and model, ready to paste
+target/release/ge-bridge-cli chat "Which model are you?"
+```
+
+On Windows the same commands are `target\release\ge-bridge-cli.exe doctor` and so on, and the tray menu has the same items (**Quick Integrations**). For OpenMausBot, use the one-click setup in [OpenMausBot](#openmausbot-one-click). For any other tool, `ge-bridge-cli env` prints what [Any other harness](#any-other-harness) describes, or `ge-bridge-cli link --list` shows which installed harnesses it can configure for you.
+
+## For AI agents
+
+This section is for an AI coding agent working in this repo. Follow it top to bottom. Every command runs from the repo root, needs no prompt when given the flags shown, and exits non-zero on failure. `AGENTS.md` has the same rules in short form.
+
+1. **Detect the OS** and use the matching folder: `scripts/windows` (PowerShell, `.ps1`), `scripts/linux` or `scripts/macos` (bash, `.sh`).
+2. **Check prerequisites without changing anything:** `scripts/<os>/setup.sh --check` (Windows: `scripts\windows\setup.ps1 -Check`). Exit 0 means ready. Exit 1 lists each missing tool on a `miss` line. Installing system tools changes the user's machine, so ask the user before you run `setup` with `--yes` / `-Yes`.
+3. **Build:** `scripts/<os>/build.sh` (Windows: `build.ps1`). Binaries land in `target/release/` (`ge-bridge`, `ge-bridge-cli`, with `.exe` on Windows).
+4. **Test:** `scripts/<os>/test.sh --quick` while you iterate (Rust unit tests and extension unit tests). Before you finish, run `scripts/<os>/test.sh` (adds the release build and the end-to-end tests). The last line is `ALL STAGES PASSED` on success. No test reaches Gemini or touches a running ge-bridge; integration tests start their own server on a free port with a temporary data folder.
+5. **Run an isolated server** when you need one, so you never touch the user's real token or prefs:
+
+   ```bash
+   GE_BRIDGE_PORT=18787 GE_BRIDGE_DATA_DIR="$(mktemp -d)" GE_BRIDGE_NO_TRAY=1 target/release/ge-bridge &
+   GE_BRIDGE_PORT=18787 GE_BRIDGE_DATA_DIR=<same folder> target/release/ge-bridge-cli doctor
+   ```
+
+   `ge-bridge-cli` reads the same variables, so it finds that server and its token.
+6. **Know what only a human can do.** Loading the extension in a browser and signing in to Gemini Enterprise need the user. Until then `doctor` reports the extension as not connected, and chat requests fail with an error that says so. That is expected, not a bug in your change. The fake extension in `tests/support/fake-extension.mjs` stands in for the browser in tests.
+7. **Talk to a running server** with `ge-bridge-cli` (`status`, `models`, `chat`, `image`, `logs --level warn`), or over HTTP with `Authorization: Bearer $(ge-bridge-cli token)`.
+8. **Follow the contribution rules** in [Development](#development): a failing test first, `extension/lib/*.js` for testable extension logic, docs updated in the same change, no real tokens or chat logs in commits.
 
 ## How it fits together
 
 ge-bridge has four parts:
 
-- **ge-bridge.exe** is the tray app. It runs the server on `127.0.0.1:8787`.
+- **ge-bridge** (`ge-bridge.exe` on Windows) runs the server on `127.0.0.1:8787`. On Windows it lives in the system tray; on Linux and macOS it runs in a terminal.
 - **The extension** carries every request into the browser.
 - **A signed-in Gemini Enterprise tab** is where the model actually runs.
-- **ge-bridge-cli.exe** is a console tool. Its `acp` mode is used by OpenMausBot.
+- **ge-bridge-cli** is a console tool for checking and using the server. Its `acp` mode is used by OpenMausBot.
 
 OpenMausBot runs its bots on the ACP engine and draws pictures through the images API. Other harnesses, such as Claude Code, Cline or Hermes, call the HTTP API directly.
 
@@ -82,25 +148,28 @@ sequenceDiagram
   A-->>O: stopReason end_turn
 ```
 
-## How to use
+## Using ge-bridge
 
-This section is for people who only want to use ge-bridge. You need `ge-bridge.exe`, the `extension` folder, and Chrome or Edge where you can sign in to Gemini Enterprise. If you do not have the exe yet, ask whoever maintains your copy, or build it yourself (see [Build](#build)).
+This section walks through the same steps as [Quick start](#quick-start) in more detail. You need the ge-bridge programs, the `extension` folder, and Chrome or Edge where you can sign in to Gemini Enterprise. If you do not have the programs yet, build them with the scripts in [Quick start](#quick-start), or ask whoever maintains your copy. Tray menu items exist on Windows only; on Linux and macOS the same actions are in the dashboard (`http://127.0.0.1:8787/`) and in `ge-bridge-cli`.
 
 ge-bridge works with any tool that can talk to an OpenAI- or Anthropic-compatible API. OpenMausBot gets a one-click setup. Every other harness needs three values, listed in [Any other harness](#any-other-harness).
 
 ### Step 1: First-time setup (about 5 minutes)
 
-1. **Start ge-bridge.** Double-click `ge-bridge.exe`. No window opens. A ge-bridge icon appears in the system tray at the bottom-right of the taskbar. If you cannot see it, click the `^` arrow to show hidden icons. If Windows shows a "Windows protected your PC" warning, the exe is unsigned. Click **More info**, then **Run anyway** only if you trust where the file came from.
+1. **Start ge-bridge.** On Linux or macOS, run `scripts/linux/run.sh` or `scripts/macos/run.sh` (or `./ge-bridge` from a built folder) and keep the terminal open; it prints the dashboard address and how to stop it. On Windows, double-click `ge-bridge.exe`. No window opens. A ge-bridge icon appears in the system tray at the bottom-right of the taskbar. If you cannot see it, click the `^` arrow to show hidden icons. If Windows shows a "Windows protected your PC" warning, the exe is unsigned. Click **More info**, then **Run anyway** only if you trust where the file came from.
 2. **Install the browser extension.** Go to `chrome://extensions` (or `edge://extensions` in Edge). Turn on **Developer mode** in the corner of the page. Click **Load unpacked** and pick the `extension` folder. Pin the extension to the toolbar so you can find it again.
-3. **Check the connection.** You do not need to copy any key. The extension finds ge-bridge on `127.0.0.1:8787` and pairs by itself within about 20 seconds. Click the extension icon. The **Server** line turns green, and **Ping server** shows the round-trip time.
+3. **Check the connection.** You do not need to copy any key. The extension finds ge-bridge on `127.0.0.1:8787` and pairs by itself within about 20 seconds. Click the extension icon. The **Server** line turns green, **Ping server** shows the round-trip time, and the **Step N of 4** box at the top names the next thing to do.
 4. **Open your Gemini Enterprise page.** Each organization has its own address, shaped like `https://vertexaisearch.cloud.google/us/home/cid/<your-id>?csesidx=<number>`. Open it the way you normally do (bookmark or the link from your organization) and sign in. The extension remembers this address. After that, **Open Gemini Enterprise** in the popup and **🌐 Open Gemini Enterprise** in the tray open it for you. You can also paste the address once under **Advanced → Gemini URL** in the popup. A small status pill appears in the bottom-right corner of the page. Click **Ping Gemini** in the popup to check that your Gemini session works. It may add an empty chat to your Gemini history.
-5. **Load your models and pick a default.** Click **🔄 Models** on the page pill. The models your tenant offers appear in the tray under **Default Model** (for example `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`). Tick the one to use when a harness does not name a model.
+5. **Load your models and pick a default.** Click **🔄 Models** on the page pill, or **🔄 Scan Available Models Now** in the popup. The models your tenant offers (for example `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`) appear in the tray under **Default Model**, in the dashboard, and in `ge-bridge-cli models`. Pick the one to use when a harness does not name a model: tick it in the tray, choose it in the dashboard, or run `ge-bridge-cli models --default <id>`.
+6. **Check everything.** Run `ge-bridge-cli doctor`. It checks every link in the chain and ends with the one thing to do next.
 
 Scan the models **before** you connect a harness in Step 2. Most harnesses read the model list only once, when you add the connection.
 
 ### Step 2: Connect your harness
 
 #### OpenMausBot (one click)
+
+OpenMausBot's one-click setup is on the Windows tray. On other systems, `ge-bridge-cli link-openmausbot` makes the same changes.
 
 1. **Quit OpenMausBot** (from its tray icon or window). Otherwise OpenMausBot writes its own copy of the bot list back over the change in step 2.
 2. Right-click the ge-bridge tray icon and choose **Quick Integrations → ⚡ Auto-Configure OpenMausBot**. It makes these changes:
@@ -151,7 +220,7 @@ What the agent can do:
 | `read_file` | Reads a text file, the whole file or a line range (`offset`, `limit`), with line numbers | No |
 | `list_dir`, `grep` | Lists folders and searches files for literal text. `.git`, `node_modules` and `target` are skipped. | No |
 | `write_file`, `edit_file` | Creates or overwrites a file, or replaces one exact piece of text | Yes |
-| `run_command` | Runs a PowerShell command in the bot's folder (default timeout 120 s, maximum 600 s) | Yes |
+| `run_command` | Runs a command in the bot's folder (PowerShell on Windows, `sh` elsewhere) (default timeout 120 s, maximum 600 s) | Yes |
 | `<server>_<tool>` | Every tool of the MCP servers OpenMausBot passes in, such as `agents_use_tool`, which also reaches `generate_image` | Approval is handled by OpenMausBot's own gates |
 
 Safety rules:
@@ -174,19 +243,19 @@ Every OpenAI- or Anthropic-compatible tool needs the same three values:
 | API key | Your pairing token | Your pairing token |
 | Model | An id from `GET /v1/models`, or `default` | Any name. `claude-*` names go to the tray's default model. |
 
-- **Get the token:** tray → **Quick Integrations → 🔑 Copy Pairing Token**. For tools configured through environment variables, **📋 Copy Hermes / Cline / OpenAI Env** and **📋 Copy Claude Code Anthropic Env** in the same menu copy ready-made lines. Each copy shows a Windows notification saying what is on the clipboard and where to paste it.
+- **Get the values:** `ge-bridge-cli env` prints all three for OpenAI-style tools, and `ge-bridge-cli env anthropic` for Claude Code. Add `--shell powershell` or `--shell dotenv` for other formats (the default is PowerShell on Windows and `sh` elsewhere). `ge-bridge-cli token` prints the token alone. The dashboard has **Copy OpenAI env** and **Copy Claude Code env** buttons. On Windows the tray has the same under **Quick Integrations** (**🔑 Copy Pairing Token**, **📋 Copy Hermes / Cline / OpenAI Env**, **📋 Copy Claude Code Anthropic Env**).
 - **The base URL is the usual mistake.** OpenAI-style tools need `/v1` at the end. Anthropic-style tools add `/v1/messages` themselves, so a base URL that ends in `/v1` returns 404.
 - **Ready-made configs** for Hermes, Claude Code, Continue, Cline, Aider and Zed are in [docs/harness-templates.md](docs/harness-templates.md).
 
-To check the three values before you touch the harness, run this in PowerShell with your token:
+To check the three values before you touch the harness, run this with your token (`curl.exe` in Windows PowerShell):
 
-```powershell
-curl.exe -H "Authorization: Bearer gemb_YOUR_PAIRING_TOKEN" http://127.0.0.1:8787/v1/models
+```bash
+curl -H "Authorization: Bearer gemb_YOUR_PAIRING_TOKEN" http://127.0.0.1:8787/v1/models
 ```
 
 It prints the model list. A 401 means the token is wrong. An empty list means the models have not been scanned yet. [`ge-bridge-cli doctor`](#command-line-tool) checks all of this in one go.
 
-**Image generation** for any harness: ge-bridge serves the OpenAI Images API at `POST http://127.0.0.1:8787/v1/images/generations` with the same token. Send `{"prompt": "...", "size": "1024x1024"}`; the answer is `{"data": [{"b64_json": "..."}]}`. Set `"response_format": "url"` to get a `data:` URL instead. `size` only picks square, landscape or portrait, `n` must be 1, and `model` is ignored because Gemini chooses its image model. Plain chat requests never generate images.
+Any harness can also generate images; see [Image generation](#image-generation).
 
 ### Choosing a model
 
@@ -195,15 +264,15 @@ The model name the harness sends decides which Gemini model answers:
 | The harness sends | Gemini uses |
 | --- | --- |
 | An id from `/v1/models`, such as `gemini-3.5-flash` | That model |
-| `default`, `auto`, `gemini-enterprise`, or any `claude-*` or `gpt-*` name | The tray's **Default Model** |
+| `default`, `auto`, `gemini-enterprise`, or any `claude-*` or `gpt-*` name | The **Default Model** (tray, dashboard, or `ge-bridge-cli models --default`) |
 | An id followed by `:<effort>`, such as `gemini-4-argon:high` | That model. The effort part has no effect (see [Known limitations](#known-limitations)). |
 | A model the tenant has locked | An error that names the model |
 
-To check which model answers, choose **🌐 Open Control Center** in the tray and ask "Which model are you?" in the playground.
+To check which model answers, run `ge-bridge-cli chat "Which model are you?"`, or open the dashboard (**🌐 Open Control Center** in the tray) and ask in the playground.
 
 ### Every day
 
-1. Make sure the ge-bridge icon is in the tray. To start it automatically, tick **Start with Windows** in the tray menu.
+1. Make sure ge-bridge is running: the icon is in the tray on Windows (tick **Start with Windows** to start it automatically), or `scripts/<os>/run.sh` is running in a terminal on Linux and macOS.
 2. Keep one signed-in Gemini Enterprise tab open. Leave its window open but not minimized. It can sit behind other windows.
 3. Use your harness as usual. Each request goes to Gemini Enterprise through your signed-in session, and the answer streams back.
 
@@ -213,8 +282,9 @@ The tray menu and the Control Center list the Gemini tabs the server can use. A 
 
 | What you see | What to do |
 | --- | --- |
-| The popup says "Server not running" | Start `ge-bridge.exe` and check that the tray icon is there. The extension reconnects by itself. |
-| The popup says "Pairing refused by server" | The extension was loaded from a modified `manifest.json` (its ID changed). Reload the original `extension` folder. As a fallback, paste the token from **🔑 Copy Pairing Token** under **Advanced** in the popup. |
+| Not sure what is wrong | Run `ge-bridge-cli doctor`. It checks each link in order and prints the fix for the first one that fails. |
+| The popup says "Server not running" | Start ge-bridge (`ge-bridge.exe` on Windows, `scripts/<os>/run.sh` on Linux and macOS). The extension reconnects by itself. |
+| The popup says "Pairing refused by server" | The extension was loaded from a modified `manifest.json` (its ID changed). Reload the original `extension` folder. As a fallback, paste the output of `ge-bridge-cli token` (or tray **🔑 Copy Pairing Token**) under **Advanced → Manual Server Token** in the popup. |
 | **Ping Gemini** fails at step `target` | The tab is not on your Gemini Enterprise home address. Open the address with `/home/cid/…?csesidx=…`. |
 | **Ping Gemini** fails at step `auth` | Your Gemini session expired. Sign in again in the tab. |
 | The model list is empty, or a harness shows old model names | Click **🔄 Models** on the page pill, **🔄 Refresh Available Models** in the tray's **Default Model** menu, or run `ge-bridge-cli models --refresh`. Then restart the harness or re-detect its models. The list is cached for 24 hours, so only these explicit refreshes open the Gemini model picker. |
@@ -222,34 +292,46 @@ The tray menu and the Control Center list the Gemini tabs the server can use. A 
 | The answer comes from a different model than you picked | Check the model name the harness sends (see [Choosing a model](#choosing-a-model)). `default`, `claude-*` and `gpt-*` names go to the tray's default model. |
 | "Chat input box not found" or "Timed out waiting for … reply" | Reload the Gemini tab. If it keeps happening, Gemini changed its page layout. Click **🎯 Calibrate** on the pill and follow its prompts: the chat input, the Send button, an answer, and the model picker. It types a test text so the Send button appears. Press Esc to skip a step that has nothing to click. |
 | Answers are slow or stop halfway | Make sure the Gemini tab is not in a minimized window. Turn off Chrome's Memory Saver for `vertexaisearch.cloud.google`. A tab Chrome has put to sleep is skipped until you open it again. |
-| Your harness returns 401 | The token in the harness is wrong. Copy it again from the tray. |
+| Your harness returns 401 | The token in the harness is wrong. Copy it again with `ge-bridge-cli env` or from the tray. |
 | Your harness returns 404 | The base URL is wrong. Check the `/v1` rule in [Any other harness](#any-other-harness). |
 | You signed out of Gemini or your session expired | Sign in again in the tab. ge-bridge carries on once the page is back. |
 
 ### Logs
 
-When something does not work, the logs say why. Right-click the tray icon and choose **📄 Open Logs Folder**. The folder is `%APPDATA%\ge-bridge\logs`, and it holds two files:
+When something does not work, the logs say why. The logs folder is `%APPDATA%\ge-bridge\logs` on Windows (tray → **📄 Open Logs Folder**), `~/.config/ge-bridge/logs` on Linux, and `~/Library/Application Support/ge-bridge/logs` on macOS. It holds two files:
 
 - `extension.log` records what the browser extension saw: pairing, WebSocket state, which tabs matched, whether the page could be scripted (and the exact error if not), API preflight results, model scans, and every chat turn with the model it used.
 - `server.log` records what ge-bridge itself did.
 
 Both files are JSON Lines, one entry per line with a level: `debug`, `info`, `warn` or `error`. To read them, use `ge-bridge-cli logs` (see [Command-line tool](#command-line-tool)): it prints one line per entry in local time, hides `debug` by default, and filters by level and text. Routine checks (the extension's keep-alive pings and its periodic tab diagnostics) are `debug`, so the default view shows what actually happened. Each file rotates at 1 MB and keeps one `.1` backup. Tokens, cookies, JWTs and session names are never written. Your `cid` and `csesidx` are cut down to their first few characters. If the extension cannot reach ge-bridge, open the popup, expand **Logs**, and click **Download log** to save the same entries as a file.
 
-To stop ge-bridge, right-click the tray icon and choose **Quit GeBridge**.
+To stop ge-bridge, right-click the tray icon and choose **Quit GeBridge** on Windows, or press Ctrl+C in its terminal on Linux and macOS.
 
-### Command-line tool
+## Image generation
 
-`ge-bridge-cli.exe` sits next to `ge-bridge.exe`. It tests and inspects a running ge-bridge from PowerShell or cmd, using the token stored for your Windows user. It never starts the server.
+ge-bridge serves the OpenAI Images API at `POST http://127.0.0.1:8787/v1/images/generations` with the same token as chat. Send `{"prompt": "...", "size": "1024x1024"}`; the answer is `{"data": [{"b64_json": "..."}]}`. Set `"response_format": "url"` to get a `data:` URL instead. `size` only picks square, landscape or portrait, `n` must be 1, and `model` is ignored because Gemini chooses its image model. Plain chat requests never generate images.
+
+```bash
+ge-bridge-cli image "a red apple on a white table" --size 1536x1024 --out apple.png
+```
+
+Each image takes 10 to 60 seconds and adds one chat to your Gemini history. For OpenMausBot bots, see [OpenMausBot](#openmausbot-one-click): Auto-Configure turns on its image provider, and ge-bridge saves each picture into the bot's folder.
+
+## Command-line tool
+
+`ge-bridge-cli` (`ge-bridge-cli.exe` on Windows) sits next to `ge-bridge`. It tests, inspects and uses a running ge-bridge from any terminal, with the token stored for your user. It never starts the server. `ge-bridge-cli help` lists every command and a first-run checklist.
 
 | Command | What it does |
 | --- | --- |
-| `ge-bridge-cli doctor` | Checks the server, the token, the extension, the Gemini tab and home URL, the model list, and the OpenMausBot link. Each failed check says how to fix it. Exits with 1 if any check fails. |
+| `ge-bridge-cli doctor` | Checks the server, the token, the extension, the Gemini tab and home URL, the model list, and the OpenMausBot link. Each failed check says how to fix it, and the last line names the next step. Exits with 1 if any check fails. |
 | `ge-bridge-cli status` | One-screen summary |
-| `ge-bridge-cli models [--refresh]` | Lists the models, with `*` on the default. `--refresh` rescans the Gemini model picker now instead of using the 24-hour cache. |
+| `ge-bridge-cli models [--refresh] [--default ID]` | Lists the models, with `*` on the default. `--refresh` rescans the Gemini model picker now instead of using the 24-hour cache. `--default ID` sets the default model (`auto` lets Gemini pick). |
+| `ge-bridge-cli env [openai\|anthropic] [--shell sh\|powershell\|dotenv]` | Prints the base URL, API key and model for a harness, ready to paste. Default `openai`, and the shell of your system. |
 | `ge-bridge-cli tabs` | Lists the browser tabs and API lanes the server can use |
 | `ge-bridge-cli chat "Which model are you?" [--model gemini-3.5-flash]` | Sends one prompt and prints the answer |
 | `ge-bridge-cli image "a red apple" [--size 1536x1024] [--out apple.png]` | Generates one image and saves it |
 | `ge-bridge-cli logs [--ext] [-n 50] [--level debug\|info\|warn\|error] [--grep TEXT] [--json]` | Prints the last entries of `server.log`, or `extension.log` with `--ext`, one readable line each: time, level, source, tab, message, then the details as `key=value`. `--level` is the lowest level shown (default `info`; `debug` shows everything). `--grep` keeps entries containing the text (case-insensitive). `--json` prints the raw lines. `-n` counts entries after filtering. |
+| `ge-bridge-cli link [--list\|--all\|<id>] [--config PATH]` | Finds installed harnesses (openmausbot, openbot, claude-code, zed, opencode, hermes) and writes ge-bridge into their config. `--list` only shows what it found. |
 | `ge-bridge-cli link-openmausbot` | Same as **⚡ Auto-Configure OpenMausBot** in the tray |
 | `ge-bridge-cli acp` | Runs as an ACP agent on stdin/stdout, for OpenMausBot's `customAcp` driver (see [What the ACP engine can do](#what-the-acp-engine-can-do-files-and-commands)). It prints only protocol JSON and logs to stderr. |
 | `ge-bridge-cli token` | Prints the pairing token. Keep it private. |
@@ -259,36 +341,6 @@ Example: `ge-bridge-cli logs --ext --level warn -n 20` shows the last 20 warning
 ```
 17:27:32.930 WARN  bg      api session failed  attempt=0 httpStatus=401 error="..."
 ```
-
-## Requirements
-
-- Windows 10 or later.
-- Rust via rustup, with the MSVC toolchain.
-- Visual Studio Build Tools with the "Desktop development with C++" workload.
-- Chrome or Edge, signed in to Gemini Enterprise.
-- Node.js 24 or later, only for the tests.
-
-## Build
-
-```powershell
-git clone https://github.com/SawatKia/ge-bridge.git
-cd ge-bridge
-cargo build --release
-```
-
-This builds two programs in `target\release`: `ge-bridge.exe` (the tray app; run it to start the server) and `ge-bridge-cli.exe` (the console tool described in [Command-line tool](#command-line-tool)). Both share the code in `src/lib.rs`.
-
-## Setup
-
-1. Load the extension. Open `chrome://extensions` or `edge://extensions`, enable Developer mode, click "Load unpacked", and select the `extension` folder.
-2. Pairing is automatic. The extension polls `GET /api/health`. When the server answers, it calls `POST /api/pair`. The server returns the token only when the `Origin` header is `chrome-extension://lkbfapcoeagmekmncfbdgiefneohalej`. That ID is fixed by the `key` in `manifest.json`, and web pages cannot forge it. The extension then connects to `ws://127.0.0.1:8787/ws/extension?token=<token>`. The token is stored in Windows Credential Manager. Pasting it manually under **Advanced** remains a fallback.
-3. Open your organization's Gemini Enterprise URL (`https://vertexaisearch.cloud.google/<location>/home/cid/<cid>?csesidx=<n>`; the `.google.com` host also works) and sign in. The extension learns the URL from the tab, stores it, and sends it to the server (`GEMINI_TARGET` frame), so the tray can open it. Keep that tab in a non-minimized window, or Chrome may throttle it and slow streaming.
-4. Sync models. Model ids are read from the browser tab's model picker at runtime. They are the ids Gemini's API takes: `Gemini 3.1 Pro · Preview` becomes `gemini-3.1-pro-preview`. Use the on-page pill or **🔄 Refresh Available Models** in the tray's **Default Model** submenu to refresh the list, then pick a default model. The list is saved in `models_cache.json` and reused for 24 hours. Within that time, connecting the extension and `GET /v1/models?refresh=true` do not rescan. Only the tray, the dashboard button, the page pill and `ge-bridge-cli models --refresh` do.
-5. Connect a harness. See [Step 2: Connect your harness](#step-2-connect-your-harness).
-
-The dashboard is at `http://127.0.0.1:8787/`.
-
-A request can append a reasoning suffix to the model id, for example `some-model:high`. It is parsed but has no effect on Gemini Enterprise.
 
 ## Endpoints
 
@@ -328,35 +380,73 @@ Gemini Enterprise has no native tool calling, so ge-bridge writes the tools into
 
 **Human pacing.** The extension waits before sending each question about as long as a person would take to read the previous answer: the answer's word count (Thai words are found with `Intl.Segmenter`, so they count without spaces) divided by a random reading speed between 200 and 250 words per minute, plus Gaussian jitter (standard deviation 15% of the reading time), kept between a minimum of 1.5 s and a maximum of 20 s. The wait is shared by all tabs and API lanes, and queued questions go one at a time. Turn it off or change the reading speed, the minimum and the **maximum delay** (up to 600 s) in the popup under **Advanced**. Image requests never wait more than 20 s, because ge-bridge gives an image 115 s and OpenMausBot 120 s. Pacing makes agent tool loops slower: every tool round waits too. It spaces requests out; it does not hide that the requests come from the extension. The extension log shows `pacing: next question not before` (with words, wpm and ms) and `pacing: waiting before the next question` at debug level.
 
-## Connecting other harnesses
+## Development
 
-See [docs/harness-templates.md](docs/harness-templates.md) for config templates.
+### Requirements
 
-## Tests
+| | Windows 10 or later | Linux (Debian/Ubuntu, Fedora, Arch, openSUSE, Alpine) | macOS |
+| --- | --- | --- | --- |
+| Rust (stable, via rustup) | MSVC toolchain (`stable-msvc`) | ✓ | ✓ |
+| C linker | Visual Studio Build Tools, "Desktop development with C++" | `gcc` / `build-essential` | Xcode Command Line Tools |
+| Node.js 22 or later | Tests only | Tests only | Tests only |
+| Chrome or Edge, signed in to Gemini Enterprise | To use it | To use it | To use it |
+
+`scripts/<os>/setup` checks all of these and offers to install what is missing: winget on Windows, the system package manager and rustup on Linux, Homebrew and rustup on macOS. Linux needs no GTK or other desktop libraries, because the tray is Windows-only. On Linux the script only tells you how to install Node, because distribution packages are often too old.
+
+### Scripts
+
+Run every script from anywhere; each one finds the repo root itself. All of them take `--help`.
+
+| Script | Options | What it does |
+| --- | --- | --- |
+| `setup` | `--check` / `-Check` (report only), `--yes` / `-Yes` (install without asking) | Checks Rust, the C linker and Node, installs what is missing after asking, and fetches the Rust dependencies |
+| `build` | `--debug` / `-DebugBuild`, `--dist` / `-Dist` | Builds both programs. `--dist` also packs them with the extension and README into `dist/ge-bridge-<os>-<arch>` (`.tar.gz` or `.zip`) to hand to someone else |
+| `test` | `--quick` / `-Quick`, `--no-build` / `-NoBuild` | Runs the test stages below |
+| `run` | `--port N` / `-Port N`, `--data-dir DIR` (Linux, macOS), `-NoTray` (Windows) | Builds if needed and starts the server |
+
+The `.sh` scripts run in bash 3.2 or later, so the macOS system bash works. A plain build without the scripts is `cargo build --release`; it puts `ge-bridge` and `ge-bridge-cli` (`.exe` on Windows) in `target/release`. Both share the code in `src/lib.rs`.
+
+### How pairing and model sync work
+
+1. Load the extension. Open `chrome://extensions` or `edge://extensions`, enable Developer mode, click "Load unpacked", and select the `extension` folder.
+2. Pairing is automatic. The extension polls `GET /api/health`. When the server answers, it calls `POST /api/pair`. The server returns the token only when the `Origin` header is `chrome-extension://lkbfapcoeagmekmncfbdgiefneohalej`. That ID is fixed by the `key` in `manifest.json`, and web pages cannot forge it. The extension then connects to `ws://127.0.0.1:8787/ws/extension?token=<token>`. The token is stored in Windows Credential Manager on Windows, and in `secret.token` (readable only by you) in the ge-bridge config folder on Linux and macOS. Pasting it manually under **Advanced** remains a fallback.
+3. Open your organization's Gemini Enterprise URL (`https://vertexaisearch.cloud.google/<location>/home/cid/<cid>?csesidx=<n>`; the `.google.com` host also works) and sign in. The extension learns the URL from the tab, stores it, and sends it to the server (`GEMINI_TARGET` frame), so the tray can open it. Keep that tab in a non-minimized window, or Chrome may throttle it and slow streaming.
+4. Sync models. Model ids are read from the browser tab's model picker at runtime. They are the ids Gemini's API takes: `Gemini 3.1 Pro · Preview` becomes `gemini-3.1-pro-preview`. Use the on-page pill, the popup, **🔄 Refresh Available Models** in the tray's **Default Model** submenu, or `ge-bridge-cli models --refresh` to refresh the list, then pick a default model. The list is saved in `models_cache.json` and reused for 24 hours. Within that time, connecting the extension and `GET /v1/models?refresh=true` do not rescan. Only the tray, the dashboard button, the popup, the page pill and `ge-bridge-cli models --refresh` do.
+5. Connect a harness. See [Step 2: Connect your harness](#step-2-connect-your-harness).
+
+The dashboard is at `http://127.0.0.1:8787/`.
+
+A request can append a reasoning suffix to the model id, for example `some-model:high`. It is parsed but has no effect on Gemini Enterprise.
+
+### Tests
 
 Run every layer with one command from the repo root:
 
-```powershell
-powershell -File tools/test-all.ps1
+```bash
+scripts/linux/test.sh        # or scripts/macos/test.sh
 ```
 
-It stops at the first failing stage. The stages run in this order:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows\test.ps1   # tools\test-all.ps1 still works and calls this
+```
+
+`--quick` (`-Quick`) runs only the two unit stages, and `--no-build` (`-NoBuild`) reuses the binaries already in `target/release`. Each stage prints PASS or FAIL, the run stops at the first failure, and the last line is `ALL STAGES PASSED` on success. The stages run in this order:
 
 | Stage | Command | What it covers |
 | --- | --- | --- |
 | Rust unit | `cargo test` | Stream parser (`<tool_call>` split at any byte), prompt rendering (role, rules last, tool pruning, recovery prompt, number masking), refusal detection and image rescue helpers, model and effort resolution, URL validation, origin and auth checks, extension link bookkeeping, env config |
 | Build | `cargo build --release` | The exe the integration tests run |
-| Extension unit | `node --test "tests/unit/*.test.mjs"` | `extension/lib/gemini.js`: Gemini URL parser, base64url, JWT signing, the Ping Gemini probe with a fake `fetch`, human pacing (word count, reading speed, Gaussian jitter, clamping) |
-| Integration | `node --test "tests/integration/*.test.mjs"` | The real exe end to end, with a fake extension (`tests/support/fake-extension.mjs`) in place of the browser, including `/v1/images/generations`, `ge-bridge-cli`, and `ge-bridge-cli acp` driven by a test ACP client (`tests/support/acp-client.mjs`) with a fake MCP server (`tests/support/fake-mcp.mjs`) |
+| Extension unit | `node --test tests/unit/*.test.mjs` | `extension/lib/*.js`: Gemini URL parser, base64url, JWT signing, the Ping Gemini probe with a fake `fetch`, human pacing (word count, reading speed, Gaussian jitter, clamping), log helpers, and the popup's next-step guide (`setup.js`) |
+| Integration | `node --test tests/integration/*.test.mjs` | The real exe end to end, with a fake extension (`tests/support/fake-extension.mjs`) in place of the browser, including `/v1/images/generations`, `ge-bridge-cli`, and `ge-bridge-cli acp` driven by a test ACP client (`tests/support/acp-client.mjs`) with a fake MCP server (`tests/support/fake-mcp.mjs`) |
 
 Integration tests start their own copy of the exe on a free port with a temporary data dir. They do not touch a running ge-bridge, your browser extension, your prefs, or your stored token. Three environment variables make this possible, and you can also use them by hand:
 
 | Variable | Effect |
 | --- | --- |
 | `GE_BRIDGE_PORT` | Port for this run only. It is not saved to prefs. |
-| `GE_BRIDGE_DATA_DIR` | Prefs and a plain `token` file live in this folder. Credential Manager and `%APPDATA%\ge-bridge` are not used. It also allows a second instance to run. |
-| `GE_BRIDGE_NO_TRAY` | `1` runs the server without a tray icon. |
-| `GE_BRIDGE_TEST_BIN_DIR` | Tests only: the folder holding the `ge-bridge.exe` and `ge-bridge-cli.exe` to test, instead of `target\release`. Use it while your release exe is running and locked: `$env:CARGO_TARGET_DIR="target\test-build"; cargo build --release`, then set it to `target\test-build\release`. |
+| `GE_BRIDGE_DATA_DIR` | Prefs and a plain `token` file live in this folder. The normal config folder and the stored token are not used. It also allows a second instance to run. |
+| `GE_BRIDGE_NO_TRAY` | `1` runs the server without a tray icon (Windows; Linux and macOS never show one). |
+| `GE_BRIDGE_TEST_BIN_DIR` | Tests only: the folder holding the `ge-bridge` and `ge-bridge-cli` binaries to test, instead of `target/release`. On Windows, use it while your release exe is running and locked: `$env:CARGO_TARGET_DIR="target\test-build"; cargo build --release`, then set it to `target\test-build\release`. |
 
 None of the tests reach Gemini Enterprise. The DOM automation in `extension/content.js` and the live Ping Gemini call still need a manual check on a real tab.
 
@@ -385,43 +475,46 @@ Contributions are welcome. Keep changes small and focused, one topic per change.
 
 ### Development setup
 
-1. Install the tools listed in [Requirements](#requirements).
-2. Build a debug binary with `cargo build`. A debug build keeps a console window, so `eprintln!` output is visible. The release build (`cargo build --release`) hides the console.
-3. Load `extension/` unpacked as described in [How to use](#how-to-use). After editing extension files, click the reload button on the extension card and refresh the Gemini tab.
+1. Run `scripts/<os>/setup` (see [Requirements](#requirements)).
+2. Build a debug binary with `scripts/<os>/build --debug` or `cargo build`. On Windows a debug build keeps a console window, so `eprintln!` output is visible; the release build hides the console.
+3. Load `extension/` unpacked as described in [Quick start](#quick-start). After editing extension files, click the reload button on the extension card and refresh the Gemini tab.
 
 ### Test-driven workflow
 
-1. Write a test that shows the bug or the new behavior, and run it to see it fail. Pure Rust logic gets an inline `#[cfg(test)]` test next to the code. Extension logic goes in `extension/lib/gemini.js` with a test in `tests/unit/`. Anything that crosses HTTP or WebSocket gets a test in `tests/integration/`.
+1. Write a test that shows the bug or the new behavior, and run it to see it fail. Pure Rust logic gets an inline `#[cfg(test)]` test next to the code. Extension logic goes in `extension/lib/` (for example `gemini.js` or `setup.js`) with a test in `tests/unit/`. Anything that crosses HTTP or WebSocket gets a test in `tests/integration/`.
 2. Make the smallest change that turns it green.
-3. Run `powershell -File tools/test-all.ps1`. Every stage must pass, so you know nothing old broke.
+3. Run `scripts/<os>/test`. Every stage must pass, so you know nothing old broke.
 
 ### Before you submit a change
 
-- `tools/test-all.ps1` passes, with no new compiler warnings.
+- `scripts/<os>/test` passes, with no new compiler warnings. If you change platform-specific code (`#[cfg(windows)]`, paths, the scripts), say in the change which systems you ran it on.
 - If you change the server ↔ extension protocol, update `tests/support/fake-extension.mjs` and add an integration test for the new behavior.
-- Keep `chrome.*`, DOM and WebSocket code thin. Put logic you want tested into `extension/lib/gemini.js`, which Node can load.
+- Keep `chrome.*`, DOM and WebSocket code thin. Put logic you want tested into `extension/lib/`, which Node can load.
 - Any change to `extension/content.js` is tried by hand on a live Gemini Enterprise tab. The automated tests do not cover the page's DOM.
-- Docs follow the code. If you rename a tray menu item, an endpoint, or a setup step, update this README and `docs/harness-templates.md` in the same change.
+- Docs follow the code. If you rename a tray menu item, an endpoint, a CLI command, a script option, or a setup step, update this README, `AGENTS.md` and `docs/harness-templates.md` in the same change.
 
 ### Ground rules
 
 - Never commit a real pairing token, screenshot, or chat log from your tenant. Use the placeholder `gemb_YOUR_PAIRING_TOKEN` in docs.
-- `tools/` scripts stay zero-dependency (plain Node, no `package.json`).
+- `tools/` and `scripts/` stay zero-dependency (plain Node, bash and PowerShell, no `package.json`).
 - Do not add size, memory, or speed figures to the docs unless you measured them and say how.
 - Bug reports help most when they include the ge-bridge version, browser and version, the log from the Control Center, and what the extension pill showed.
 
 ## Repo layout
 
 ```text
+README.md, AGENTS.md    AGENTS.md: short rules for AI agents working in this repo (CLAUDE.md points to it)
 Cargo.toml, Cargo.lock
 build.rs                embeds assets/ge-bridge.ico as the exe and tray icon
 assets/
   icon.svg              master icon
   ge-bridge.ico         generated by tools/make-icons.ps1
 src/
-  main.rs               tray app entry point (ge-bridge.exe)
-  bin/ge-bridge-cli.rs  console CLI (ge-bridge-cli.exe)
-  lib.rs, config.rs, state.rs, link.rs, server.rs, images.rs, integrations.rs, tray.rs, logfile.rs
+  main.rs               server entry point (ge-bridge): tray on Windows, headless elsewhere
+  bin/ge-bridge-cli.rs  console CLI (ge-bridge-cli)
+  lib.rs, config.rs, state.rs, link.rs, server.rs, images.rs, integrations.rs, logfile.rs
+  tray.rs               Windows tray menu (built on Windows only)
+  http_client.rs        CLI and ACP client for the local server, platform hints
   stream.rs             prompt rendering, tool-call parsing, image tool detection
   recovery.rs           refusal and policy-block detection, image rescue prompt
   logview.rs            readable log lines for ge-bridge-cli logs
@@ -430,17 +523,22 @@ src/
   acp/                  ge-bridge-cli acp: rpc.rs (stdio JSON-RPC), agent.rs (sessions, tool loop, approvals),
                         llm.rs (client for the local server), tools.rs (file/command tools, folder confinement),
                         mcp.rs (MCP stdio client), types.rs
-  dashboard.html        embedded into the exe
+  dashboard.html        embedded into the server
 extension/
   manifest.json, background.js, content.js, popup.html, popup.js
   lib/gemini.js         pure, unit-tested logic shared by background.js and content.js
+  lib/setup.js          the popup's "Step N of 4" next-step guide
   icons/                generated by tools/make-icons.ps1
+scripts/
+  linux/, macos/        setup.sh, build.sh, test.sh, run.sh
+  windows/              setup.ps1, build.ps1, test.ps1, run.ps1 (+ common.ps1)
+  lib/common.sh         shared helpers for the .sh scripts
 tests/
   unit/                 extension lib tests (node:test)
-  integration/          end-to-end tests against an isolated exe (node:test)
-  support/              test server launcher and fake extension
+  integration/          end-to-end tests against an isolated server (node:test)
+  support/              test server launcher, fake extension, ACP client, fake MCP server
 tools/
-  test-all.ps1          runs every test layer
+  test-all.ps1          older entry point; runs scripts/windows/test.ps1
   make-icons.ps1        regenerates every raster icon from assets/icon.svg (needs ImageMagick)
 docs/
   harness-templates.md
