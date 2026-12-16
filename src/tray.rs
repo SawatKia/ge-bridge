@@ -1,3 +1,4 @@
+use crate::harness::{self, HarnessStatus, LinkCtx};
 use crate::integrations;
 use crate::notify::{self, Notice};
 use crate::state::{AppState, TraySignal};
@@ -16,7 +17,6 @@ pub fn run_tray_loop(state: Arc<AppState>) {
 
     let menu = build_tray_menu(&state);
     let icon = app_icon();
-
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("GeBridge v2 — Gemini Enterprise Local AI Server")
@@ -62,27 +62,79 @@ pub fn run_tray_loop(state: Arc<AppState>) {
                 state.request_models_sync(true, "tray");
             } else if id == "calibrate_ui" {
                 let _ = state.send_to_extension(&json!({ "type": "START_CALIBRATION" }));
-            } else if id == "link_openmausbot" {
+            } else if id == "link_all_harnesses" {
                 let prefs = state.prefs.read().clone();
-                let notice = match crate::omb::link::link_openmausbot(
-                    prefs.port,
-                    &state.token,
-                    &prefs.default_model,
-                    prefs.enable_tools_default,
-                ) {
-                    Ok(linked) => {
-                        state.log(
-                            "info",
-                            format!("Linked OpenMausBot config at {} (image generation: {}, bots moved to the ACP engine: {:?})", linked.path.display(), linked.image_gen, linked.moved_bots),
-                        );
-                        notify::openmausbot_linked(linked.image_gen, linked.moved_bots)
-                    }
-                    Err(err) => {
-                        state.log("error", format!("Linking OpenMausBot failed: {err}"));
-                        notify::openmausbot_failed(&err)
-                    }
+                let ctx = LinkCtx::from_runtime(prefs.port, &state.token, &prefs.default_model, prefs.enable_tools_default);
+                let (linked, errors) = harness::link_all_detected(&ctx);
+                for rep in &linked {
+                    state.log("info", format!("Auto-linked {} at {}", rep.name, rep.path.display()));
+                }
+                for err in &errors {
+                    state.log("error", format!("Auto-link failed: {err}"));
+                }
+                let notice = if !errors.is_empty() {
+                    notify::harness_failed("Harnesses", &errors[0])
+                } else if linked.is_empty() {
+                    notify::harness_linked("All harnesses", false)
+                } else {
+                    notify::harness_linked(&format!("{} harness(es)", linked.len()), true)
                 };
                 show(&state, &notice);
+                let _ = tray.set_menu(Some(Box::new(build_tray_menu(&state))));
+            } else if let Some(hid) = id.strip_prefix("link:") {
+                let prefs = state.prefs.read().clone();
+                let ctx = LinkCtx::from_runtime(prefs.port, &state.token, &prefs.default_model, prefs.enable_tools_default);
+                if hid == "openmausbot" {
+                    let notice = match crate::omb::link::link_openmausbot(
+                        prefs.port,
+                        &state.token,
+                        &prefs.default_model,
+                        prefs.enable_tools_default,
+                    ) {
+                        Ok(linked) => {
+                            state.log(
+                                "info",
+                                format!(
+                                    "Linked OpenMausBot config at {} (image generation: {}, bots moved to the ACP engine: {:?})",
+                                    linked.path.display(),
+                                    linked.image_gen,
+                                    linked.moved_bots
+                                ),
+                            );
+                            notify::openmausbot_linked(linked.image_gen, linked.moved_bots)
+                        }
+                        Err(err) => {
+                            state.log("error", format!("Linking OpenMausBot failed: {err}"));
+                            notify::openmausbot_failed(&err)
+                        }
+                    };
+                    show(&state, &notice);
+                } else if let Some(h) = harness::find(hid) {
+                    if h.can_auto_link() {
+                        let notice = match h.link(&ctx, None) {
+                            Ok(rep) => {
+                                state.log("info", format!("Linked {} at {}", rep.name, rep.path.display()));
+                                notify::harness_linked(&rep.name, rep.needs_restart)
+                            }
+                            Err(err) => {
+                                state.log("error", format!("Linking {} failed: {err}", h.name()));
+                                notify::harness_failed(h.name(), &err)
+                            }
+                        };
+                        show(&state, &notice);
+                    } else {
+                        let copied = integrations::copy_to_clipboard(&h.manual_hint(&ctx));
+                        show(
+                            &state,
+                            &if copied {
+                                notify::openai_env_copied(&prefs.default_model)
+                            } else {
+                                notify::clipboard_failed()
+                            },
+                        );
+                    }
+                }
+                let _ = tray.set_menu(Some(Box::new(build_tray_menu(&state))));
             } else if id == "copy_openai_env" {
                 let prefs = state.prefs.read().clone();
                 let copied = integrations::copy_to_clipboard(&format!(
@@ -190,24 +242,24 @@ fn build_tray_menu(state: &AppState) -> Menu {
 
     // 1-Click Harness Integrations Submenu
     let int_sub = Submenu::new("Quick Integrations", true);
-    let _ = int_sub.append(&MenuItem::with_id(
-        "link_openmausbot",
-        "⚡ Auto-Configure OpenMausBot",
-        true,
-        None,
-    ));
-    let _ = int_sub.append(&MenuItem::with_id(
-        "copy_openai_env",
-        "📋 Copy Hermes / Cline / OpenAI Env",
-        true,
-        None,
-    ));
-    let _ = int_sub.append(&MenuItem::with_id(
-        "copy_claude_env",
-        "📋 Copy Claude Code Anthropic Env",
-        true,
-        None,
-    ));
+    let _ = int_sub.append(&MenuItem::with_id("link_all_harnesses", "⚡ Auto-Configure All Detected", true, None));
+    let _ = int_sub.append(&PredefinedMenuItem::separator());
+
+    let ctx = LinkCtx::from_runtime(prefs.port, &state.token, &prefs.default_model, prefs.enable_tools_default);
+    for h in harness::detect_all(&ctx) {
+        let label = match h.status {
+            HarnessStatus::Linked => format!("✔ {} (Linked — Re-sync)", h.name),
+            HarnessStatus::Outdated => format!("⚠️ {} (Update Config)", h.name),
+            HarnessStatus::Unlinked => format!("⚡ Auto-Configure {}", h.name),
+            HarnessStatus::NotInstalled => format!("⚡ Configure {} (Create)", h.name),
+            HarnessStatus::ManualOnly => format!("📋 Copy Config for {}", h.name),
+        };
+        let _ = int_sub.append(&MenuItem::with_id(format!("link:{}", h.id), label, true, None));
+    }
+
+    let _ = int_sub.append(&PredefinedMenuItem::separator());
+    let _ = int_sub.append(&MenuItem::with_id("copy_openai_env", "📋 Copy OpenAI Env", true, None));
+    let _ = int_sub.append(&MenuItem::with_id("copy_claude_env", "📋 Copy Anthropic Env", true, None));
     let _ = int_sub.append(&MenuItem::with_id("copy_token", "🔑 Copy Pairing Token", true, None));
     let _ = menu.append(&int_sub);
 
@@ -219,18 +271,8 @@ fn build_tray_menu(state: &AppState) -> Menu {
         None,
     ));
     let _ = menu.append(&MenuItem::with_id("open_logs", "📄 Open Logs Folder", true, None));
-    let _ = menu.append(&MenuItem::with_id(
-        "open_gemini",
-        "🌐 Open Gemini Enterprise",
-        true,
-        None,
-    ));
-    let _ = menu.append(&MenuItem::with_id(
-        "calibrate_ui",
-        "🎯 Visual Calibrate Browser Selectors",
-        true,
-        None,
-    ));
+    let _ = menu.append(&MenuItem::with_id("open_gemini", "🌐 Open Gemini Enterprise", true, None));
+    let _ = menu.append(&MenuItem::with_id("calibrate_ui", "🎯 Visual Calibrate Browser Selectors", true, None));
     let _ = menu.append(&CheckMenuItem::with_id(
         "toggle_autostart",
         "Start with Windows",
@@ -240,7 +282,6 @@ fn build_tray_menu(state: &AppState) -> Menu {
     ));
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("quit", "Quit GeBridge", true, None));
-
     menu
 }
 

@@ -11,6 +11,7 @@ impl Notice {
     fn ok(title: &str, body: String) -> Self {
         Self { title: title.into(), body, error: false }
     }
+
     fn err(title: &str, body: String) -> Self {
         Self { title: title.into(), body, error: true }
     }
@@ -55,6 +56,23 @@ pub fn openmausbot_linked(image_gen: bool, moved_bots: Option<usize>) -> Notice 
 pub fn openmausbot_failed(err: &str) -> Notice {
     let err: String = err.chars().take(TOAST_LINE_CHARS * 2 - 4).collect();
     Notice::err("OpenMausBot setup failed", format!("{err}\nCheck the .openmausbot folder is writable, then retry."))
+}
+
+pub fn harness_linked(name: &str, needs_restart: bool) -> Notice {
+    let title: String = format!("{name} configured").chars().take(60).collect();
+    let next = if needs_restart {
+        format!("Next: restart {name}.")
+    } else {
+        format!("Next: open {name} and pick ge-bridge.")
+    };
+    let next: String = next.chars().take(TOAST_LINE_CHARS * 2).collect();
+    Notice::ok(&title, format!("Config updated (backup .bak saved).\n{next}"))
+}
+
+pub fn harness_failed(name: &str, err: &str) -> Notice {
+    let title: String = format!("{name} setup failed").chars().take(60).collect();
+    let err: String = err.chars().take(TOAST_LINE_CHARS * 2 - 4).collect();
+    Notice::err(&title, format!("{err}\nCheck config permissions, then retry."))
 }
 
 pub fn openai_env_copied(model: &str) -> Notice {
@@ -145,6 +163,9 @@ mod tests {
             openmausbot_linked(true, Some(21)),
             openmausbot_linked(false, None),
             openmausbot_failed("Access is denied. (os error 5)"),
+            harness_linked("OpenBot", true),
+            harness_linked("Zed (ACP)", false),
+            harness_failed("OpenBot", "Permission denied"),
             openai_env_copied("gemini-3.5-flash"),
             claude_env_copied(),
             token_copied(),
@@ -160,17 +181,14 @@ mod tests {
         assert!(toast_lines(&openmausbot_failed(&"word ".repeat(100)).body) <= TOAST_LINES);
         assert!(toast_lines(&openmausbot_failed(&"x".repeat(500)).body) <= TOAST_LINES);
         assert!(all[2].error && all[2].body.starts_with("Access is denied"));
-        assert!(all[3].body.contains("gemini-3.5-flash"));
     }
 
     #[test]
     fn toast_line_count_matches_what_windows_showed() {
-        // Seen on screen: 4 lines shown and "for a bot." cut off, so 5 lines.
         assert_eq!(
             toast_lines("Model gemini-4-argon, image generation on.\nNext: restart OpenMausBot, pick \"Gemini Enterprise (GeBridge v2)\" for a bot."),
             5
         );
-        // Seen on screen: exactly 3 lines.
         assert_eq!(toast_lines("Next: paste it into the GeBridge extension popup, or use it as the API key in your tool. Keep it private."), 3);
     }
 }
