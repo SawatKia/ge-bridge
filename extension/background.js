@@ -1,52 +1,72 @@
 const DEFAULT_HOST = '127.0.0.1:8787';
 importScripts('lib/log.js', 'lib/gemini.js');
+
 const log = GeBridgeLog;
 const { GEMINI_HOST_PATTERNS, GEMINI_FALLBACK_URL, isGeminiUrl, parseGeminiUrl } = GeBridgeLib;
+
 const RETRY_BASE_MS = 2000;
 const RETRY_MAX_MS = 30000;
+const HEALTH_TIMEOUT_MS = 3500;
 const DIAG_MIN_GAP_MS = 60000;
 const DIAG_UPDATE_GAP_MS = 5000;
+const WAKE_TIMEOUT_MS = 30000;
+const IMAGE_PACING_CAP_MS = 20000;
+
 const WATCH_HOST_RE = /vertexaisearch|gemini/i;
 const INJECT_FILES = ['lib/log.js', 'lib/gemini.js', 'content.js'];
 const TRANSPORTS = ['auto', 'api-sw', 'api-tab', 'dom'];
 const VIRTUAL_LANES = [900001, 900002];
-const isVirtualLane = (id) => VIRTUAL_LANES.includes(id);
-// Failures at these steps with these causes mean the API is unreachable from this context
-// 'stream' too: a turn moves on only while nothing has streamed (progress.started stops it otherwise).
 const FALLBACK_STEPS = ['auth', 'jwt', 'session', 'stream'];
+
+const isVirtualLane = (id) => VIRTUAL_LANES.includes(id);
 
 const laneSessions = new Map(); // laneId -> Gemini session name (memory only)
 const swClients = new Map();    // homeUrl -> client (keeps the JWT cache)
-let lastPreflight = null;
+const tabPorts = new Map();
 
+let lastPreflight = null;
 let ws = null;
 let wsConnected = false;
 let lastError = null;
+let lastHint = null;
+let lastHealth = null;
 let reconnectTimer = null;
 let connecting = false;
 let needRepair = false;
 let serverUp = null;
 let retryDelay = RETRY_BASE_MS;
-const tabPorts = new Map();
 
 let diagRunning = null;
 let lastDiagAt = 0;
 let lastDiag = null;
+let wakeInFlight = null;
+let pacingUntil = 0;
+let pacingGate = Promise.resolve();
 
 log.attachSender((frame) => wsSend(frame));
 log.start();
-log.restore().then((n) => log.info('restored persisted log', { entries: n })).catch(() => {});
+log.restore().then((n) => log.info('restored persisted log', { entries: n, level: log.getLevel() })).catch(() => {});
 log.info('service worker start', {
   version: chrome.runtime.getManifest().version,
   extensionId: chrome.runtime.id,
   userAgent: navigator.userAgent
 });
 
+// ---------- config & helpers ----------
+
+function normalizeHost(raw) {
+  return String(raw || DEFAULT_HOST)
+    .trim()
+    .replace(/^(https?|wss?):\/\//i, '')
+    .replace(/\/+$/, '');
+}
+
 async function getConfig() {
-  const d = await chrome.storage.local.get(['host', 'token']);
+  const d = await chrome.storage.local.get(['host', 'token', 'manualToken']);
   return {
-    host: (d.host || DEFAULT_HOST).replace(/^https?:\/\//, '').replace(/\/+$/, ''),
-    token: (d.token || '').trim()
+    host: normalizeHost(d.host || DEFAULT_HOST),
+    token: (d.token || '').trim(),
+    manualToken: Boolean(d.manualToken)
   };
 }
 
@@ -58,9 +78,12 @@ function wsSend(obj) {
   return false;
 }
 
-// Chrome-unloaded (Memory Saver / restored-not-loaded) tabs cannot be scripted until they load.
 function isSleeping(t) {
   return Boolean(t.discarded) || t.status === 'unloaded';
+}
+
+function hostOf(url) {
+  try { return new URL(url).hostname; } catch { return ''; }
 }
 
 async function geminiTabs({ includeSleeping = false } = {}) {
@@ -107,7 +130,6 @@ async function getTransport() {
   return TRANSPORTS.includes(transport) ? transport : 'auto';
 }
 
-// Model for a turn: the harness's targetModel wins, else the popup default; 'auto' = let Gemini choose.
 async function resolveModel(msg) {
   if (msg.targetModel) return msg.targetModel;
   const { defaultModel } = await chrome.storage.local.get('defaultModel');
@@ -128,7 +150,6 @@ function swClientFor(target) {
   return c;
 }
 
-// Steps auth + jwt only (no session creation, so no empty chats appear in the user's history).
 async function runApiPreflight(reason) {
   const target = await getStoredTarget();
   if (!target) {
@@ -161,13 +182,6 @@ function canFallBack(err) {
 }
 
 // ---------- Keeping a Gemini tab usable ----------
-// Chrome's Memory Saver unloads background tabs, and an unloaded Gemini tab cannot run a turn: every
-// "No scriptable Gemini tab" failure in the logs (Nov 2026) happened while the only Gemini tab was
-// discarded. Gemini tabs are therefore marked not auto-discardable, and a sleeping one is reloaded (in
-// the background) when a turn needs it; with no Gemini tab at all, the saved home page is opened.
-
-const WAKE_TIMEOUT_MS = 30000;
-let wakeInFlight = null;
 
 async function keepTabAwake(tab) {
   if (!tab || tab.autoDiscardable === false) return;
@@ -195,8 +209,18 @@ async function waitScriptable(tabId, timeoutMs) {
   return false;
 }
 
-// A scriptable Gemini tab, waking or opening one when needed. One wake at a time: jobs that arrive
-// while a tab is waking wait for the same wake.
+async function findScriptableTab(preferId, target) {
+  const tabs = await geminiTabs();
+  tabs.sort((a, b) => (b.id === preferId ? 1 : 0) - (a.id === preferId ? 1 : 0));
+  for (const t of tabs) {
+    if (target && hostOf(t.url) !== hostOf(target.origin)) continue;
+    try {
+      if (await sendToTab(t.id, { type: 'PING_TAB' })) return t;
+    } catch { /* not scriptable */ }
+  }
+  return null;
+}
+
 async function ensureScriptableTab(preferId, target, jobId) {
   const ready = await findScriptableTab(preferId, target);
   if (ready) return ready;
@@ -227,18 +251,6 @@ async function ensureScriptableTab(preferId, target, jobId) {
     })().finally(() => { wakeInFlight = null; });
   }
   return wakeInFlight;
-}
-
-async function findScriptableTab(preferId, target) {
-  const tabs = await geminiTabs();
-  tabs.sort((a, b) => (b.id === preferId ? 1 : 0) - (a.id === preferId ? 1 : 0));
-  for (const t of tabs) {
-    if (target && hostOf(t.url) !== hostOf(target.origin)) continue;
-    try {
-      if (await sendToTab(t.id, { type: 'PING_TAB' })) return t;
-    } catch { /* not scriptable */ }
-  }
-  return null;
 }
 
 function apiTurnInSw(msg, target, session, progress) {
@@ -285,14 +297,6 @@ async function domTurn(msg) {
 }
 
 // ---------- Human pacing ----------
-// After each answer the next question waits about as long as reading that answer takes (random
-// 200-250 wpm plus Gaussian jitter, clamped to the popup's min/max delay). One account, one reader:
-// the wait is shared by every tab and API lane, and queued jobs pass one at a time.
-
-let pacingUntil = 0;
-let pacingGate = Promise.resolve();
-// Image requests time out after 115 s in ge-bridge (120 s in OpenMausBot), so their wait is capped.
-const IMAGE_PACING_CAP_MS = 20000;
 
 async function getPacing() {
   const { pacing } = await chrome.storage.local.get('pacing');
@@ -308,7 +312,6 @@ function waitForPacing(jobId, kind) {
       log.debug('pacing: waiting before the next question', { jobId, kind, ms: wait });
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
-    // Hold any job queued behind this one for at least the minimum, until this answer sets the real wait.
     pacingUntil = Date.now() + p.minDelayMs;
   });
   pacingGate = run.catch(() => {});
@@ -345,8 +348,8 @@ async function handleRunTurn(rawMsg) {
     wsSend({ type: 'TURN_DONE', jobId: msg.jobId, error: why });
     return;
   }
-  const failures = [];
 
+  const failures = [];
   const lane = msg.tabId;
   const progress = { started: false };
   for (const mode of order) {
@@ -381,8 +384,6 @@ async function handleRunTurn(rawMsg) {
   syncTabsToServer();
 }
 
-// One generated image via the API: service worker first, then inside a Gemini tab (page origin).
-// Replies IMAGE_DONE { jobId, mime, b64 } or { jobId, error }. Image bytes are never logged.
 async function handleRunImage(msg) {
   await waitForPacing(msg.jobId, 'image');
   const transport = await getTransport();
@@ -428,25 +429,107 @@ async function learnFromOpenTabs() {
   await keepGeminiTabsAwake();
 }
 
-async function fetchHealth(host) {
+// ---------- Local server detection & diagnostics ----------
+
+async function fetchHealth(rawHost) {
+  const host = normalizeHost(rawHost);
+  let url;
   try {
-    const t0 = performance.now();
-    const res = await fetch(`http://${host}/api/health`, { signal: AbortSignal.timeout(2000) });
-    if (!res.ok) {
-      log.warn('health check failed', { host, status: res.status });
-      return null;
-    }
-    const body = await res.json();
-    if (!body?.ok || body.name !== 'ge-bridge') {
-      log.warn('health check: not a ge-bridge server', { host, name: body?.name });
-      return null;
-    }
+    url = new URL(`http://${host}/api/health`);
+  } catch {
+    const res = {
+      ok: false,
+      code: 'INVALID_HOST',
+      reason: `Invalid server host "${host}"`,
+      hint: 'Set Local Daemon Host under Advanced (e.g. 127.0.0.1:8787).'
+    };
+    log.error('health check: invalid host', { host });
+    return res;
+  }
+
+  let hasPerm = true;
+  try {
+    hasPerm = await chrome.permissions.contains({ origins: [`${url.origin}/*`] });
+  } catch { /* ignore if unsupported */ }
+  if (!hasPerm) {
+    const res = {
+      ok: false,
+      code: 'NO_HOST_PERMISSION',
+      reason: `Extension lacks host permission for ${url.origin}`,
+      hint: 'Use 127.0.0.1 or localhost, or add this origin to manifest host_permissions and reload the extension.'
+    };
+    log.error('health check: missing host permission', { origin: url.origin });
+    return res;
+  }
+
+  const t0 = performance.now();
+  try {
+    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
     const ms = Math.round(performance.now() - t0);
+    if (!res.ok) {
+      const out = {
+        ok: false,
+        code: 'HTTP_ERROR',
+        httpStatus: res.status,
+        ms,
+        reason: `Server responded HTTP ${res.status} at ${url.pathname}`,
+        hint: res.status === 404
+          ? `Another service may be running on ${host}, or the server version is outdated.`
+          : `Check the local ge-bridge server logs for HTTP ${res.status} errors.`
+      };
+      log.warn('health check failed', { host, status: res.status, ms });
+      return out;
+    }
+
+    let body;
+    try {
+      body = await res.json();
+    } catch {
+      const out = {
+        ok: false,
+        code: 'INVALID_JSON',
+        ms,
+        reason: `Non-JSON response from http://${host}/api/health`,
+        hint: `Another application may be listening on ${host}. Verify the port in Advanced.`
+      };
+      log.warn('health check: non-JSON response', { host, ms });
+      return out;
+    }
+
+    if (!body?.ok || body.name !== 'ge-bridge') {
+      const out = {
+        ok: false,
+        code: 'WRONG_SERVICE',
+        ms,
+        reason: `Unexpected service on ${host} (name="${body?.name || 'unknown'}")`,
+        hint: 'Expected a ge-bridge server. Check that no other app is using this port.'
+      };
+      log.warn('health check: not a ge-bridge server', { host, name: body?.name, ok: body?.ok });
+      return out;
+    }
+
     log.debug('health ok', { host, status: res.status, ms, version: body.version });
-    return { ...body, ms };
+    return { ...body, ok: true, ms, host };
   } catch (err) {
-    log.warn('health check error', { host, error: err.message });
-    return null;
+    const ms = Math.round(performance.now() - t0);
+    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    const out = isTimeout
+      ? {
+          ok: false,
+          code: 'TIMEOUT',
+          ms,
+          reason: `Timed out after ${HEALTH_TIMEOUT_MS}ms reaching http://${host}/api/health`,
+          hint: 'The local server is hung, slow to respond, or blocked by a firewall.'
+        }
+      : {
+          ok: false,
+          code: 'NETWORK_ERROR',
+          ms,
+          reason: `Cannot reach http://${host}/api/health (${err?.message || 'Failed to fetch'})`,
+          hint: 'Start the local ge-bridge daemon, or verify the host/port under Advanced.'
+        };
+    log.warn('health check error', { host, code: out.code, ms, error: err?.message });
+    return out;
   }
 }
 
@@ -455,15 +538,17 @@ async function requestPairToken(host) {
     const res = await fetch(`http://${host}/api/pair`, { method: 'POST', signal: AbortSignal.timeout(3000) });
     if (!res.ok) {
       log.warn('pair refused', { host, status: res.status });
-      return null;
+      return { ok: false, reason: `Pairing refused by server (HTTP ${res.status})`, hint: 'Copy the token from the server and paste it under Advanced > Manual Server Token.' };
     }
     const { token } = await res.json();
-    const ok = typeof token === 'string' && Boolean(token);
+    const ok = typeof token === 'string' && Boolean(token.trim());
     log.info('pair result', { host, status: res.status, gotToken: ok });
-    return ok ? token : null;
+    return ok
+      ? { ok: true, token: token.trim() }
+      : { ok: false, reason: 'Server /api/pair returned no token', hint: 'Paste the token manually under Advanced > Manual Server Token.' };
   } catch (err) {
     log.warn('pair error', { host, error: err.message });
-    return null;
+    return { ok: false, reason: `Pairing request failed: ${err.message}`, hint: 'Paste the token manually under Advanced > Manual Server Token.' };
   }
 }
 
@@ -475,7 +560,6 @@ async function syncTabsToServer() {
     try {
       info = await sendToTab(t.id, { type: 'PING_TAB' });
     } catch (err) {
-      // Tab still loading, or the content script cannot be injected
       log.warn('PING_TAB failed', { tabId: t.id, status: t.status, error: err.message });
     }
     if (info) {
@@ -502,10 +586,6 @@ async function syncTabsToServer() {
 }
 
 // ---------- injection diagnostics ----------
-
-function hostOf(url) {
-  try { return new URL(url).hostname; } catch { return ''; }
-}
 
 function probeInPage() {
   return {
@@ -574,20 +654,6 @@ async function doDiagnostics(reason) {
     const all = await chrome.tabs.query({});
     const cands = all.filter((t) => WATCH_HOST_RE.test(hostOf(t.url || '')));
     result.candidates = cands.length;
-    log.debug('diag: tabs with vertexaisearch/gemini host', {
-      totalTabs: all.length,
-      tabsWithoutUrl: all.filter((t) => !t.url).length,
-      tabs: cands.map((t) => ({
-        tabId: t.id,
-        url: t.url,
-        status: t.status,
-        discarded: t.discarded,
-        frozen: t.frozen,
-        active: t.active,
-        incognito: t.incognito,
-        windowId: t.windowId
-      }))
-    });
 
     const matchedIds = new Set(matched.map((t) => t.id));
     const missed = cands.filter((t) => !matchedIds.has(t.id));
@@ -637,32 +703,51 @@ function scheduleReconnect() {
   retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
 }
 
-async function connectWebSocket() {
+function closeActiveSocket() {
+  clearTimeout(reconnectTimer);
+  const old = ws;
+  ws = null;
+  wsConnected = false;
+  chrome.action.setBadgeText({ text: '' });
+  if (old) {
+    try { old.close(); } catch { /* ignore */ }
+  }
+}
+
+async function connectWebSocket({ force = false } = {}) {
+  if (force) closeActiveSocket();
   if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) return;
   connecting = true;
   try {
     const cfg = await getConfig();
     const health = await fetchHealth(cfg.host);
-    serverUp = Boolean(health);
-    if (!health) {
-      lastError = 'Server not running';
+    lastHealth = health;
+    serverUp = Boolean(health.ok);
+    if (!health.ok) {
+      lastError = health.reason;
+      lastHint = health.hint;
       scheduleReconnect();
       return;
     }
+
     let token = cfg.token;
-    if (!token || needRepair) {
-      log.info('pairing', { hadToken: Boolean(cfg.token), needRepair });
-      token = await requestPairToken(cfg.host);
-      if (!token) {
-        lastError = 'Pairing refused by server';
+    if (!token || (needRepair && !cfg.manualToken)) {
+      log.info('pairing with server', { hadToken: Boolean(cfg.token), needRepair, manualToken: cfg.manualToken });
+      const paired = await requestPairToken(cfg.host);
+      if (!paired.ok) {
+        lastError = paired.reason;
+        lastHint = paired.hint;
         scheduleReconnect();
         return;
       }
-      await chrome.storage.local.set({ token });
+      token = paired.token;
+      await chrome.storage.local.set({ token, manualToken: false });
       needRepair = false;
     }
-    openSocket(cfg.host, token);
+    openSocket(cfg.host, token, cfg.manualToken);
   } catch (err) {
+    lastError = err.message;
+    lastHint = 'Check extension logs for details.';
     log.error('connectWebSocket failed', err);
     scheduleReconnect();
   } finally {
@@ -670,23 +755,26 @@ async function connectWebSocket() {
   }
 }
 
-function openSocket(host, token) {
+function openSocket(host, token, isManualToken = false) {
   let opened = false;
   let socket;
   try {
     socket = new WebSocket(`ws://${host}/ws/extension?token=${encodeURIComponent(token)}`);
   } catch (err) {
-    lastError = err.message;
+    lastError = `WebSocket error: ${err.message}`;
+    lastHint = 'Verify Local Daemon Host under Advanced.';
     log.error('WebSocket constructor threw', { host, error: err.message });
+    scheduleReconnect();
     return;
   }
   ws = socket;
-  log.info('websocket connecting', { host });
+  log.info('websocket connecting', { host, isManualToken });
 
   socket.onopen = () => {
     opened = true;
     wsConnected = true;
     lastError = null;
+    lastHint = null;
     retryDelay = RETRY_BASE_MS;
     log.info('websocket open', { host });
     chrome.action.setBadgeText({ text: 'ON' });
@@ -709,6 +797,7 @@ function openSocket(host, token) {
       return;
     }
     if (msg.type !== 'PONG') log.debug('server message', { type: msg.type, tabId: msg.tabId, jobId: msg.jobId });
+
     if (msg.type === 'REQUEST_MODELS_SYNC') {
       const tabs = await geminiTabs();
       if (tabs[0]) {
@@ -751,8 +840,14 @@ function openSocket(host, token) {
     ws = null;
     chrome.action.setBadgeText({ text: '' });
     if (!opened) {
-      needRepair = true;
-      lastError = 'Connection rejected, re-pairing';
+      if (isManualToken) {
+        lastError = `WebSocket rejected (code ${event.code}) with manual token`;
+        lastHint = 'Verify the manual token matches the server, or clear it to auto-pair.';
+      } else {
+        needRepair = true;
+        lastError = `WebSocket rejected (code ${event.code}), re-pairing...`;
+        lastHint = 'If auto-pairing fails, paste the server token manually under Advanced.';
+      }
     }
     scheduleReconnect();
   };
@@ -761,11 +856,17 @@ function openSocket(host, token) {
 async function pingServer() {
   const { host } = await getConfig();
   const health = await fetchHealth(host);
-  serverUp = Boolean(health);
-  if (!health) return { ok: false, error: 'Server not running' };
+  lastHealth = health;
+  serverUp = Boolean(health.ok);
+  if (!health.ok) {
+    lastError = health.reason;
+    lastHint = health.hint;
+    return { ok: false, error: health.reason, hint: health.hint, code: health.code, host };
+  }
   const wsState = ws ? ['connecting', 'open', 'closing', 'closed'][ws.readyState] : 'closed';
   return {
     ok: true,
+    host,
     ms: health.ms,
     version: health.version,
     wsState,
@@ -797,7 +898,8 @@ async function pingGemini() {
   }
 }
 
-// Keep MV3 Service Worker continuously responsive
+// ---------- lifecycle & listeners ----------
+
 chrome.alarms.create('ws-keepalive', { periodInMinutes: 0.35 });
 chrome.alarms.onAlarm.addListener(() => {
   learnFromOpenTabs().catch((err) => log.warn('learnFromOpenTabs failed', { error: err.message }));
@@ -855,7 +957,17 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+function replyAsync(sendResponse, fn) {
+  Promise.resolve().then(fn).then(sendResponse).catch((err) => {
+    log.error('message handler failed', err);
+    sendResponse({ ok: false, error: err.message });
+  });
+  return true;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || !msg.type) return false;
+
   if (msg.type === 'LOG') {
     log.ingest(msg.entry, sender?.tab?.id);
     sendResponse({ ok: true });
@@ -867,137 +979,158 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.type === 'GET_LOGS') {
-    sendResponse({ entries: log.entries(), count: log.count(), lastError: log.lastError() });
+    sendResponse({ entries: log.entries(), count: log.count(), lastError: log.lastError(), level: log.getLevel() });
+    return false;
+  }
+  if (msg.type === 'CLEAR_LOGS') {
+    log.clear();
+    log.info('logs cleared by user');
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === 'POPUP_SET_LOG_LEVEL') {
+    const level = log.setLevel(msg.level, { persist: true });
+    log.info('log level updated', { level });
+    sendResponse({ ok: true, level });
     return false;
   }
   if (msg.type === 'POPUP_DIAG') {
-    (async () => {
+    return replyAsync(sendResponse, async () => {
       const diag = await runInjectionDiagnostics('popup');
-      sendResponse({
+      return {
         version: chrome.runtime.getManifest().version,
         extensionId: chrome.runtime.id,
         userAgent: navigator.userAgent,
         serverUp,
         wsConnected,
         lastError,
+        lastHint,
+        lastHealth,
         diag
-      });
-    })().catch((err) => {
-      log.error('POPUP_DIAG failed', err);
-      sendResponse({ error: err.message });
+      };
     });
-    return true;
   }
   if (msg.type === 'POPUP_STATE') {
-    (async () => {
+    return replyAsync(sendResponse, async () => {
       const cfg = await getConfig();
       const health = await fetchHealth(cfg.host);
-      serverUp = Boolean(health);
-      if (health && !wsConnected) connectWebSocket();
-      const { geminiTarget } = await chrome.storage.local.get('geminiTarget');
+      lastHealth = health;
+      serverUp = Boolean(health.ok);
+      if (health.ok && !wsConnected) connectWebSocket();
+      if (!health.ok) {
+        lastError = health.reason;
+        lastHint = health.hint;
+      }
+      const { geminiTarget, defaultModel, scannedModels } = await chrome.storage.local.get(['geminiTarget', 'defaultModel', 'scannedModels']);
       const tabs = await geminiTabs();
-      sendResponse({
+      return {
         ...cfg,
         transport: await getTransport(),
         pacing: await getPacing(),
-        ...(await chrome.storage.local.get(['defaultModel', 'scannedModels'])),
+        logLevel: log.getLevel(),
+        defaultModel,
+        scannedModels,
         preflight: lastPreflight && { ok: lastPreflight.ok, failedStep: lastPreflight.failedStep, httpStatus: lastPreflight.httpStatus },
         wsConnected,
         serverUp,
-        lastError: serverUp ? lastError : 'Server not running',
+        lastError: serverUp ? lastError : health.reason,
+        lastHint: serverUp ? lastHint : health.hint,
         homeUrl: geminiTarget?.homeUrl || '',
         geminiTabs: tabs.length
-      });
-    })();
-    return true;
+      };
+    });
   }
   if (msg.type === 'POPUP_SAVE') {
-    log.info('popup: save host/token', { host: msg.host, tokenProvided: Boolean(msg.token) });
-    chrome.storage.local.set({ host: msg.host, token: msg.token }).then(() => {
+    return replyAsync(sendResponse, async () => {
+      const host = normalizeHost(msg.host);
+      const token = String(msg.token || '').trim();
+      const manualToken = Boolean(token);
+      log.info('popup: save host/token', { host, tokenProvided: manualToken });
+      await chrome.storage.local.set({ host, token, manualToken });
       needRepair = false;
       retryDelay = RETRY_BASE_MS;
-      if (ws) ws.close();
-      connectWebSocket();
-      sendResponse({ ok: true });
+      connectWebSocket({ force: true });
+      return { ok: true, host, manualToken };
     });
-    return true;
   }
   if (msg.type === 'POPUP_SET_DEFAULT_MODEL') {
-    const defaultModel = typeof msg.model === 'string' && msg.model ? msg.model : 'auto';
-    log.info('popup: set default model', { defaultModel });
-    chrome.storage.local.set({ defaultModel }).then(() => sendResponse({ ok: true, defaultModel }));
-    return true;
+    return replyAsync(sendResponse, async () => {
+      const defaultModel = typeof msg.model === 'string' && msg.model ? msg.model : 'auto';
+      log.info('popup: set default model', { defaultModel });
+      await chrome.storage.local.set({ defaultModel });
+      return { ok: true, defaultModel };
+    });
   }
   if (msg.type === 'POPUP_SET_PACING') {
-    const pacing = GeBridgeLib.normalizePacing(msg.pacing);
-    log.info('popup: set pacing', pacing);
-    chrome.storage.local.set({ pacing }).then(() => sendResponse({ ok: true, pacing }));
-    return true;
+    return replyAsync(sendResponse, async () => {
+      const pacing = GeBridgeLib.normalizePacing(msg.pacing);
+      log.info('popup: set pacing', pacing);
+      await chrome.storage.local.set({ pacing });
+      return { ok: true, pacing };
+    });
   }
   if (msg.type === 'POPUP_SET_TRANSPORT') {
-    const transport = TRANSPORTS.includes(msg.transport) ? msg.transport : 'auto';
-    log.info('popup: set transport', { transport });
-    chrome.storage.local.set({ transport }).then(() => {
+    return replyAsync(sendResponse, async () => {
+      const transport = TRANSPORTS.includes(msg.transport) ? msg.transport : 'auto';
+      log.info('popup: set transport', { transport });
+      await chrome.storage.local.set({ transport });
       syncTabsToServer();
-      sendResponse({ ok: true, transport });
+      return { ok: true, transport };
     });
-    return true;
   }
   if (msg.type === 'POPUP_SET_GEMINI_URL') {
-    const raw = String(msg.url || '').trim();
-    if (!raw) {
-      chrome.storage.local.remove('geminiTarget').then(() => sendResponse({ ok: true, cleared: true }));
-      return true;
-    }
-    const target = parseGeminiUrl(raw);
-    if (!target) {
-      log.warn('popup: rejected Gemini URL', { url: raw });
-      sendResponse({ ok: false });
-      return false;
-    }
-    chrome.storage.local.set({ geminiTarget: target }).then(() => {
+    return replyAsync(sendResponse, async () => {
+      const raw = String(msg.url || '').trim();
+      if (!raw) {
+        await chrome.storage.local.remove('geminiTarget');
+        return { ok: true, cleared: true };
+      }
+      const target = parseGeminiUrl(raw);
+      if (!target) {
+        log.warn('popup: rejected Gemini URL', { url: raw });
+        return { ok: false };
+      }
+      await chrome.storage.local.set({ geminiTarget: target });
       sendTarget(target);
       syncTabsToServer();
-      sendResponse({ ok: true });
+      return { ok: true };
     });
-    return true;
   }
   if (msg.type === 'POPUP_OPEN_GEMINI') {
-    chrome.storage.local.get('geminiTarget').then(({ geminiTarget }) => {
+    return replyAsync(sendResponse, async () => {
+      const { geminiTarget } = await chrome.storage.local.get('geminiTarget');
       chrome.tabs.create({ url: geminiTarget?.homeUrl || GEMINI_FALLBACK_URL });
-      sendResponse({ ok: true, hasTarget: Boolean(geminiTarget) });
+      return { ok: true, hasTarget: Boolean(geminiTarget) };
     });
-    return true;
   }
   if (msg.type === 'POPUP_PING_SERVER') {
-    pingServer().then(sendResponse);
-    return true;
+    return replyAsync(sendResponse, () => pingServer());
   }
   if (msg.type === 'POPUP_PING_GEMINI') {
-    pingGemini().then(sendResponse);
-    return true;
+    return replyAsync(sendResponse, () => pingGemini());
   }
   if (msg.type === 'POPUP_SCAN_MODELS') {
-    geminiTabs().then((tabs) => {
+    return replyAsync(sendResponse, async () => {
+      const tabs = await geminiTabs();
       if (tabs[0]) {
         chrome.tabs.sendMessage(tabs[0].id, { type: 'SCAN_MODELS', forceOpenMenu: true })
           .catch((err) => log.warn('SCAN_MODELS delivery failed', { tabId: tabs[0].id, error: err.message }));
       }
-      sendResponse({ ok: Boolean(tabs[0]) });
+      return { ok: Boolean(tabs[0]) };
     });
-    return true;
   }
   if (msg.type === 'POPUP_CALIBRATE') {
-    geminiTabs().then((tabs) => {
+    return replyAsync(sendResponse, async () => {
+      const tabs = await geminiTabs();
       if (tabs[0]) {
         chrome.tabs.update(tabs[0].id, { active: true });
         chrome.tabs.sendMessage(tabs[0].id, { type: 'START_CALIBRATION' })
           .catch((err) => log.warn('START_CALIBRATION delivery failed', { tabId: tabs[0].id, error: err.message }));
       }
-      sendResponse({ ok: Boolean(tabs[0]) });
+      return { ok: Boolean(tabs[0]) };
     });
-    return true;
   }
+  return false;
 });
 
 learnFromOpenTabs().catch((err) => log.warn('learnFromOpenTabs failed', { error: err.message }));
