@@ -1,9 +1,10 @@
-// Structured, redacting logger shared by the service worker, content script and popup.
+// Structured, redacting logger shared by the service worker, content script, and popup.
 // Classic script (importScripts / content_scripts / <script>); safe to load more than once.
 //  - service worker ("bg"): ring buffer + chrome.storage.local persistence + EXT_LOG frames to the server
-//  - content script / popup: forwards each entry to the background via runtime.sendMessage({type:'LOG'})
+//  - content script / popup: forwards each entry to the background via runtime.sendMessage({ type: 'LOG' })
 var GeBridgeLog = globalThis.GeBridgeLog || (() => {
   const LEVELS = ['debug', 'info', 'warn', 'error'];
+  const LEVEL_RANK = Object.freeze({ debug: 0, info: 1, warn: 2, error: 3 });
   const SOURCES = ['bg', 'content', 'popup'];
   const MSG_MAX = 500;
   const DATA_MAX = 4096;
@@ -11,6 +12,8 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
   const FRAME_MAX = 500;
   const PENDING_CAP = 50;
   const STORE_KEY = 'geLogBuffer';
+  const LEVEL_STORE_KEY = 'geLogLevel';
+  const DEFAULT_LEVEL = 'info';
   const MAX_DEPTH = 5;
   const MAX_ITEMS = 50;
 
@@ -20,10 +23,15 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
   const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
   const SENSITIVE_KEY_RE = /token|authoriz|xsrf|cookie|secret|passw|credential|^session(name|_name|id)?$/i;
 
+  function normalizeLevel(level) {
+    const l = String(level || '').toLowerCase();
+    return LEVELS.includes(l) ? l : DEFAULT_LEVEL;
+  }
+
   function redactUrl(raw) {
     const m = /^([^?#]*)(?:\?([^#]*))?(?:#.*)?$/.exec(raw);
     if (!m) return '[url]';
-    let base = m[1]
+    const base = m[1]
       .replace(/(\/cid\/)([^/\s]{4})[^/\s]*/g, '$1$2…')
       .replace(/(\/sessions\/)[^/\s]+/g, '$1[redacted]');
     const query = m[2];
@@ -99,7 +107,7 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
   function makeEntry({ level, src, msg, data, tabId, ts } = {}) {
     const entry = {
       ts: Number.isFinite(ts) ? ts : Date.now(),
-      level: LEVELS.includes(level) ? level : 'info',
+      level: normalizeLevel(level),
       src: SOURCES.includes(src) ? src : 'bg'
     };
     const tid = Number.isInteger(tabId) ? tabId : (data && Number.isInteger(data.tabId) ? data.tabId : undefined);
@@ -135,12 +143,30 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
     const forward = opts.forward || null;
     const echo = Boolean(opts.echo);
     const ring = createRing(cap);
+
+    let minLevel = normalizeLevel(opts.level);
     let unsent = [];
     let sender = null;
     let persistTimer = null;
     let flushTimer = null;
     let pending = [];
     let pumping = false;
+
+    function shouldLog(level) {
+      return LEVEL_RANK[normalizeLevel(level)] >= LEVEL_RANK[minLevel];
+    }
+
+    function setLevel(level, { persist = false } = {}) {
+      minLevel = normalizeLevel(level);
+      if (persist && storage) {
+        Promise.resolve(storage.set({ [LEVEL_STORE_KEY]: minLevel })).catch(() => {});
+      }
+      return minLevel;
+    }
+
+    function getLevel() {
+      return minLevel;
+    }
 
     function persistSoon() {
       if (!storage || persistTimer) return;
@@ -187,15 +213,18 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
     }
 
     function log(level, msg, data) {
+      const normalized = normalizeLevel(level);
+      if (!shouldLog(normalized)) return null;
+
       let entry;
       try {
-        entry = makeEntry({ level, src, msg, data, ts: opts.now ? opts.now() : undefined });
+        entry = makeEntry({ level: normalized, src, msg, data, ts: opts.now ? opts.now() : undefined });
       } catch (e) {
         entry = { ts: Date.now(), level: 'error', src, msg: `log failure: ${String(e && e.message).slice(0, 200)}` };
       }
+
       if (echo && typeof console !== 'undefined') {
-        const fn = console[level] || console.log;
-        // Stringify: chrome://extensions renders raw objects as "[object Object]"
+        const fn = console[normalized] || console.log;
         let shown = '';
         if (entry.data !== undefined) {
           try { shown = JSON.stringify(entry.data); } catch { shown = String(entry.data); }
@@ -205,7 +234,6 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
       return record(entry);
     }
 
-    // Accept an entry produced in another context (content/popup) into the bg buffer.
     function ingest(raw, tabId) {
       if (mode !== 'bg' || !raw || typeof raw !== 'object') return null;
       const entry = makeEntry({
@@ -216,6 +244,7 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
         tabId: Number.isInteger(tabId) ? tabId : raw.tabId,
         ts: raw.ts
       });
+      if (!shouldLog(entry.level)) return null;
       return record(entry);
     }
 
@@ -237,9 +266,12 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
       if (!storage) return 0;
       let prior = [];
       try {
-        const d = await storage.get(STORE_KEY);
+        const d = await storage.get([STORE_KEY, LEVEL_STORE_KEY]);
+        if (d && d[LEVEL_STORE_KEY]) minLevel = normalizeLevel(d[LEVEL_STORE_KEY]);
         if (Array.isArray(d && d[STORE_KEY])) prior = d[STORE_KEY];
-      } catch { return 0; }
+      } catch {
+        return 0;
+      }
       const cur = ring.toArray();
       ring.clear();
       for (const e of prior.slice(-cap)) {
@@ -275,12 +307,22 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
       return true;
     }
 
-    const api = {
+    function clear() {
+      ring.clear();
+      unsent = [];
+      if (storage) {
+        Promise.resolve(storage.set({ [STORE_KEY]: [] })).catch(() => {});
+      }
+    }
+
+    return {
       debug: (m, d) => log('debug', m, d),
       info: (m, d) => log('info', m, d),
       warn: (m, d) => log('warn', m, d),
       error: (m, d) => log('error', m, d),
       log,
+      setLevel,
+      getLevel,
       ingest,
       flush,
       start,
@@ -292,29 +334,46 @@ var GeBridgeLog = globalThis.GeBridgeLog || (() => {
       count: () => ring.size,
       unsentCount: () => unsent.length,
       toJsonl: () => ring.toArray().map((e) => JSON.stringify(e)).join('\n') + '\n',
-      clear() { ring.clear(); unsent = []; }
+      clear
     };
-    return api;
   }
 
   // ---------- default instance for the current context ----------
 
   const hasChrome = typeof chrome !== 'undefined' && chrome.runtime;
+  const storageArea = hasChrome && chrome.storage ? chrome.storage.local : null;
   const isWorker = typeof importScripts === 'function' && typeof window === 'undefined';
   const isPopup = !isWorker && typeof location !== 'undefined' && location.protocol === 'chrome-extension:';
+
   const instance = createLogger(isWorker
-    ? { mode: 'bg', src: 'bg', echo: true, storage: hasChrome && chrome.storage ? chrome.storage.local : null }
+    ? { mode: 'bg', src: 'bg', echo: true, storage: storageArea }
     : {
       mode: 'forward',
       src: isPopup ? 'popup' : 'content',
       echo: hasChrome,
+      storage: storageArea,
       forward: hasChrome ? (entry) => chrome.runtime.sendMessage({ type: 'LOG', entry }) : null
     });
-  if (hasChrome) instance.installGlobalHandlers(globalThis);
+
+  if (hasChrome) {
+    instance.installGlobalHandlers(globalThis);
+    if (storageArea) {
+      storageArea.get(LEVEL_STORE_KEY).then((d) => {
+        if (d && d[LEVEL_STORE_KEY]) instance.setLevel(d[LEVEL_STORE_KEY]);
+      }).catch(() => {});
+    }
+    if (chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && changes[LEVEL_STORE_KEY]?.newValue) {
+          instance.setLevel(changes[LEVEL_STORE_KEY].newValue);
+        }
+      });
+    }
+  }
 
   return {
     ...instance,
-    redact, redactString, redactUrl, makeEntry, createLogger, createRing,
-    LEVELS, RING_CAP, FRAME_MAX, MSG_MAX, DATA_MAX
+    redact, redactString, redactUrl, makeEntry, createLogger, createRing, normalizeLevel,
+    LEVELS, SOURCES, RING_CAP, FRAME_MAX, MSG_MAX, DATA_MAX, LEVEL_STORE_KEY
   };
 })();
